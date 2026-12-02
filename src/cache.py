@@ -4,6 +4,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from src.postgres_compat import PostgresConnection
 from src.reputation import canonical_reputation_giver, canonical_reputation_level
@@ -14,6 +15,7 @@ AUDIT_ACTION_TYPES = {
     "items", "mining", "other", "ships", "timers", "trade", "updates",
 }
 
+PUBLIC_DISCORD_SETUP_CHANNEL = "sc_companion_guild_setup"
 SCANNER_DIAGNOSTIC_RETENTION_SECONDS = 6 * 60 * 60
 WEBSITE_VISIT_RETENTION_DAYS = 90
 WEBSITE_LANGUAGE_RETENTION_DAYS = 180
@@ -841,6 +843,66 @@ class SQLiteCache:
                 updated_at = excluded.updated_at
             """,
             (guild_id, guild_name, json.dumps(modules), configured_by, now, now, channel_setup_mode, channel_setup_mode),
+        )
+        self._connection.commit()
+
+    async def save_generated_guild_channels(
+        self,
+        configured: dict[str, Any],
+        modules: dict[str, dict[str, object]],
+    ) -> None:
+        # A manager may save newer settings while channel creation awaits Discord.
+        self._connection.execute(
+            """
+            UPDATE guild_bot_settings SET modules_json = ?, updated_at = ?
+            WHERE guild_id = ? AND channel_setup_mode = 'automatic'
+                AND modules_json = ? AND updated_at = ? AND configured_by = ?
+            """,
+            (
+                json.dumps(modules), int(time.time()), configured["guild_id"],
+                json.dumps(configured["modules"]), configured["updated_at"], configured["configured_by"],
+            ),
+        )
+        self._connection.commit()
+
+    async def request_public_discord_setup(self, guild_id: int) -> None:
+        key = f"guild:{guild_id}:discord-setup-request"
+        revision = uuid4().hex
+        if not isinstance(self._connection, PostgresConnection):
+            await self.set(key, revision, 315360000)
+            return
+
+        # The pending request and its notification commit together.
+        self._connection.execute(
+            """
+            WITH queued AS (
+                INSERT INTO cache_entries (cache_key, value_json, expires_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(cache_key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    expires_at = excluded.expires_at
+                RETURNING cache_key
+            )
+            SELECT pg_notify(?, ?) FROM queued
+            """,
+            (key, json.dumps(revision), int(time.time()) + 315360000,
+             PUBLIC_DISCORD_SETUP_CHANNEL, str(guild_id)),
+        ).fetchone()
+        self._connection.commit()
+
+    async def pending_public_discord_setups(self) -> list[int]:
+        rows = self._connection.execute(
+            "SELECT cache_key FROM cache_entries "
+            "WHERE cache_key LIKE 'guild:%:discord-setup-request' AND expires_at > ?",
+            (int(time.time()),),
+        ).fetchall()
+        return [int(key.split(":")[1]) for (key,) in rows]
+
+    async def finish_public_discord_setup(self, guild_id: int, revision: str) -> None:
+        # Leave a newer request pending if it arrived during Discord setup.
+        self._connection.execute(
+            "DELETE FROM cache_entries WHERE cache_key = ? AND value_json = ?",
+            (f"guild:{guild_id}:discord-setup-request", json.dumps(revision)),
         )
         self._connection.commit()
 

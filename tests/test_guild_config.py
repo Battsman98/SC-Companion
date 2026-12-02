@@ -170,7 +170,7 @@ def test_bot_repairs_legacy_reputation_forum_on_startup() -> None:
     repair_source = inspect.getsource(GameAssistBot.ensure_reputation_submission_channels)
     activity_source = inspect.getsource(GameAssistBot.ensure_activity_progress_channel)
     ready_source = inspect.getsource(GameAssistBot.on_ready)
-    loop_source = inspect.getsource(GameAssistBot._guild_sync_loop)
+    loop_source = inspect.getsource(GameAssistBot._sync_guild_resources)
 
     assert 'guild.forums if channel.name == "rep-submissions"' in repair_source
     assert 'name="rep-submissions-archive"' in repair_source
@@ -354,7 +354,9 @@ def test_deleting_award_removes_discord_role_before_database_record(monkeypatch)
 
 def test_award_settings_can_create_and_assign_a_manager_role(monkeypatch) -> None:
     async def scenario() -> None:
-        cache = SimpleNamespace(save_award_settings=AsyncMock())
+        cache = SimpleNamespace(
+            save_award_settings=AsyncMock(), request_public_discord_setup=AsyncMock()
+        )
         monkeypatch.setattr(web, "state", lambda: SimpleNamespace(cache=cache))
         monkeypatch.setattr(web, "_award_dashboard_manager", AsyncMock(return_value={"id": 123}))
         monkeypatch.setattr(web, "_discord_guild_roles", AsyncMock(return_value=[]))
@@ -379,6 +381,7 @@ def test_award_settings_can_create_and_assign_a_manager_role(monkeypatch) -> Non
             json_payload={"name": "Award Manager", "mentionable": True},
         )
         cache.save_award_settings.assert_awaited_once_with(123, True, 456, 99, None)
+        cache.request_public_discord_setup.assert_awaited_once_with(123)
 
     asyncio.run(scenario())
 
@@ -481,6 +484,7 @@ def test_management_api_saves_only_a_users_managed_guild(monkeypatch, tmp_path) 
         verify.assert_awaited_once_with(123, 99)
         saved = await cache.guild_bot_settings(123)
         assert saved is not None and saved["guild_name"] == "Test Server"
+        assert await cache.pending_public_discord_setups() == [123]
         await cache.close()
 
     asyncio.run(scenario())

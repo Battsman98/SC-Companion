@@ -1392,6 +1392,7 @@ async def save_guild_bot_configuration(
     await state().cache.save_guild_bot_settings(
         guild_id, guild["name"], modules, user.id, payload.channel_setup_mode
     )
+    await state().cache.request_public_discord_setup(guild_id)
     await state().cache.add_audit_event(
         "Bot Configuration Updated",
         {"Server": guild["name"], "Server ID": str(guild_id), "Updated By": user.username},
@@ -1439,6 +1440,7 @@ async def setup_development_dashboard(guild_id: int, user=Depends(require_user))
     settings = await state().cache.get(key) or {}
     settings.update(requested=True, error=None)
     await state().cache.set(key, settings, 315360000)
+    await state().cache.request_public_discord_setup(guild_id)
     return {"status": "queued"}
 
 
@@ -1474,6 +1476,7 @@ async def save_award_dashboard_settings(guild_id: int, payload: AwardSettingsReq
             f"guild:{guild_id}:award-channel-settings",
             {"panel_channel_id": payload.panel_channel_id}, 315360000,
         )
+    await state().cache.request_public_discord_setup(guild_id)
     return {"status": "saved", "manager_role_id": _snowflake(manager_role_id)}
 
 
@@ -1818,9 +1821,8 @@ async def create_reputation_channels(guild_id: int, user=Depends(require_user)) 
     except HTTPException as error:
         if error.status_code != 502:
             raise
-        # Saving the reviewer setting is the durable operation. The public bot
-        # also repairs this guild every minute, so a transient Discord API
-        # failure should not turn a valid save into a failed form submission.
+        # The reviewer settings are already saved. Let the worker retry the Discord work.
+        await state().cache.request_public_discord_setup(guild_id)
         logging.warning("Discord deferred reputation channel provisioning for guild %s", guild_id)
         return {
             "status": "pending",
