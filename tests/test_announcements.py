@@ -47,12 +47,14 @@ def test_website_setup_requires_testing_owner(monkeypatch, guild_id, owner, allo
     from src import web
     from fastapi import HTTPException
     cache = SimpleNamespace(get=AsyncMock(return_value={}), set=AsyncMock())
+    cache.request_public_discord_setup = AsyncMock()
     monkeypatch.setattr(web, 'state', lambda: SimpleNamespace(cache=cache, settings=SimpleNamespace(award_test_guild_id=1, bot_admin_user_ids=(), announcement_testing_only=True)))
     monkeypatch.setattr(web, '_managed_guild', AsyncMock(return_value={}))
     monkeypatch.setattr(web, '_discord_bot_guild', AsyncMock(return_value={'owner_id': str(owner)}))
     if allowed:
         assert asyncio.run(web.setup_development_dashboard(guild_id, SimpleNamespace(id=4))) == {'status': 'queued'}
         assert cache.set.await_args.args[1]['requested'] is True
+        cache.request_public_discord_setup.assert_awaited_once_with(guild_id)
     else:
         with pytest.raises(HTTPException):
             asyncio.run(web.setup_development_dashboard(guild_id, SimpleNamespace(id=4)))

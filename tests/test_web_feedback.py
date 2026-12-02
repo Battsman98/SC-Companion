@@ -326,7 +326,7 @@ def test_ticket_sync_runs_server_side_without_the_website() -> None:
     assert "backfill shared feedback tickets" not in ready_source
     assert "_feedback_sync_loop" in ready_source
     assert "await self.backfill_feedback_tickets()" in loop_source
-    assert "await asyncio.sleep(60)" in loop_source
+    assert "await asyncio.sleep(PUBLIC_DISCORD_REPAIR_INTERVAL_SECONDS)" in loop_source
     assert 'self.settings.runtime_profile != "public"' in backfill_source
     assert "forum.id == central_forum_id" in backfill_source
     assert 'self.settings.runtime_profile == "public"' in event_source

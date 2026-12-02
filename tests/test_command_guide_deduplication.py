@@ -9,7 +9,7 @@ from src.bot import GameAssistBot, build_guild_command_guide_embed
 
 
 def test_guild_command_guide_recovers_oldest_message_and_removes_duplicates() -> None:
-    oldest = SimpleNamespace(id=10, edit=AsyncMock(), delete=AsyncMock())
+    oldest = SimpleNamespace(id=10, embeds=[], edit=AsyncMock(), delete=AsyncMock())
     duplicate = SimpleNamespace(id=20, edit=AsyncMock(), delete=AsyncMock())
     channel = SimpleNamespace(id=99, send=AsyncMock())
     cache = SimpleNamespace(get=AsyncMock(return_value=None), set=AsyncMock())
@@ -76,7 +76,8 @@ def test_singleton_embed_preserves_loot_send_and_edit_options() -> None:
     existing = SimpleNamespace(
         id=40,
         author=SimpleNamespace(id=7),
-        embeds=[SimpleNamespace(title="Loot Command Example")],
+        content="Legacy example text",
+        embeds=[discord.Embed(title="Loot Command Example")],
         edit=AsyncMock(),
         delete=AsyncMock(),
     )
