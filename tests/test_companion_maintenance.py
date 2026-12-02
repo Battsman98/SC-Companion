@@ -60,6 +60,43 @@ def test_postgres_setup_request_stores_the_revision_and_notifies_in_one_statemen
     connection.commit.assert_called_once()
 
 
+def test_postgres_setup_lookup_binds_the_wildcard_as_a_parameter():
+    connection = MagicMock()
+    connection.execute.return_value.fetchall.return_value = [("guild:42:discord-setup-request",)]
+    cache = SQLiteCache(PostgresConnection(connection))
+
+    assert asyncio.run(cache.pending_public_discord_setups()) == [42]
+
+    statement, params = connection.execute.call_args.args
+    assert "WHERE cache_key LIKE %s AND expires_at > %s" in statement
+    assert params[0] == "guild:%:discord-setup-request"
+
+
+def test_award_panel_repairs_roles_for_the_public_worker(monkeypatch):
+    ensure_role = AsyncMock()
+    monkeypatch.setattr(bot_module, "_ensure_award_role", ensure_role)
+    guild = SimpleNamespace(
+        id=42,
+        me=SimpleNamespace(guild_permissions=SimpleNamespace(manage_roles=True)),
+        categories=[],
+    )
+    definitions = AsyncMock(return_value=[{"name": "Explorer", "role_color": 25}])
+    instance = SimpleNamespace(
+        settings=SimpleNamespace(runtime_profile="public"),
+        cache=SimpleNamespace(award_definitions=definitions),
+    )
+
+    asyncio.run(GameAssistBot.ensure_award_panel(instance, guild))
+
+    definitions.assert_awaited_once_with(42, active_only=False)
+    ensure_role.assert_awaited_once_with(guild, "Explorer", 25)
+
+    instance.settings.runtime_profile = "peep"
+    ensure_role.reset_mock()
+    asyncio.run(GameAssistBot.ensure_award_panel(instance, guild))
+    ensure_role.assert_not_awaited()
+
+
 def test_postgres_listener_subscribes_before_draining_and_handles_a_setup_event(monkeypatch):
     calls = []
 
