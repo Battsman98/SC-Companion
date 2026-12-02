@@ -893,8 +893,8 @@ class SQLiteCache:
     async def pending_public_discord_setups(self) -> list[int]:
         rows = self._connection.execute(
             "SELECT cache_key FROM cache_entries "
-            "WHERE cache_key LIKE 'guild:%:discord-setup-request' AND expires_at > ?",
-            (int(time.time()),),
+            "WHERE cache_key LIKE ? AND expires_at > ?",
+            ("guild:%:discord-setup-request", int(time.time())),
         ).fetchall()
         return [int(key.split(":")[1]) for (key,) in rows]
 

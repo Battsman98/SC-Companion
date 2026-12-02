@@ -4069,7 +4069,7 @@ class GameAssistBot(commands.Bot):
         """Publish the persistent, role-aware award workflow inside the Awards category."""
         if guild.me is None:
             return
-        if self._is_public_instance() and guild.me.guild_permissions.manage_roles:
+        if self.settings.runtime_profile == "public" and guild.me.guild_permissions.manage_roles:
             for award in await self.cache.award_definitions(guild.id, active_only=False):
                 await _ensure_award_role(guild, award["name"], int(award["role_color"]))
         category = discord.utils.find(
