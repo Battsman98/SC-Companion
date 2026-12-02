@@ -8,13 +8,14 @@ import time
 from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands
 
-from src.cache import SQLiteCache
+from src.cache import PUBLIC_DISCORD_SETUP_CHANNEL, SQLiteCache
 from src.config import Settings
 from src.malware import MalwareProtection, MalwareRejected, MalwareUnavailable
 from src.broadcasts import broadcast_group, permitted as broadcast_permitted, deliver_broadcasts, development_group, subscription_permitted, destination_available
@@ -167,6 +168,7 @@ TRADING_FORUM_TAGS = ("WTS", "WTB", "WTT")
 TRADING_GUIDE_TAG = "GUIDE"
 TRADING_STORE_TAG = "STORE"
 TRADE_STORE_SYNC_INTERVAL_SECONDS = 24 * 60 * 60
+PUBLIC_DISCORD_REPAIR_INTERVAL_SECONDS = 6 * 60 * 60
 MARKETPLACE_SHEET_SAMPLE_FILENAME = "marketplace-google-sheet-sample.png"
 MARKETPLACE_SHEET_SAMPLE_PATH = Path(__file__).with_name("assets") / MARKETPLACE_SHEET_SAMPLE_FILENAME
 HUB_PROTECTED_ROLE_NAMES = {VISITOR_ROLE_NAME, BOT_MANAGER_ROLE_NAME}
@@ -1013,6 +1015,9 @@ class GameAssistBot(commands.Bot):
         self._guild_sync_task: asyncio.Task | None = None
         self._loot_review_task: asyncio.Task | None = None
         self._feedback_sync_task: asyncio.Task | None = None
+        self._broadcast_sync_task: asyncio.Task | None = None
+        self._public_setup_task: asyncio.Task | None = None
+        self._public_setup_lock = asyncio.Lock()
         self._reputation_submission_tasks: set[asyncio.Task] = set()
         self._shared_setup_locks: dict[int, asyncio.Lock] = {}
         self._shared_recovery_tasks: dict[int, asyncio.Task] = {}
@@ -1077,6 +1082,7 @@ class GameAssistBot(commands.Bot):
             self.tree.add_command(command)
         self.tree.add_command(admin_group)
         self.tree.add_command(development_group)
+        self.tree.add_command(setup_command)
 
         # Primary-community maintenance commands are deliberately excluded
         # from the global command registration.
@@ -1206,6 +1212,10 @@ class GameAssistBot(commands.Bot):
             self._loot_review_task = asyncio.create_task(self._loot_review_sync_loop())
         if self._feedback_sync_task is None:
             self._feedback_sync_task = asyncio.create_task(self._feedback_sync_loop())
+        if self._broadcast_sync_task is None:
+            self._broadcast_sync_task = asyncio.create_task(self._broadcast_sync_loop())
+        if self.settings.runtime_profile == "public" and self._public_setup_task is None:
+            self._public_setup_task = asyncio.create_task(self._public_setup_request_loop())
 
     async def on_guild_join(self, guild: discord.Guild) -> None:
         await self.cache.record_guild_installation(guild.id, guild.name, guild.member_count)
@@ -1367,6 +1377,9 @@ class GameAssistBot(commands.Bot):
 
     async def sync_mirrored_feedback_attachments(self, thread: discord.Thread, central_thread_id: int) -> None:
         try:
+            central = await self.fetch_channel(central_thread_id)
+            if not isinstance(central, discord.Thread) or central.archived:
+                return
             messages = [message async for message in thread.history(limit=50, oldest_first=True)]
             attachments = [attachment for message in messages for attachment in message.attachments]
             embedded_image = next((embed.image.url for message in messages for embed in message.embeds if embed.image.url), None)
@@ -1376,9 +1389,6 @@ class GameAssistBot(commands.Bot):
             )
             if not report_message and not attachments and not embedded_image:
                 return
-            central = await self.fetch_channel(central_thread_id)
-            if not isinstance(central, discord.Thread):
-                return
             central_starter = await central.fetch_message(central.id)
             if not central_starter.embeds:
                 return
@@ -1386,7 +1396,7 @@ class GameAssistBot(commands.Bot):
                 # Peep owns central posts created by Peep or the website. The
                 # public bot must not repeatedly attempt forbidden edits.
                 return
-            embed = central_starter.embeds[0]
+            embed = central_starter.embeds[0].copy()
             has_attachment_field = any(field.name == "Attachments" for field in embed.fields)
             if has_attachment_field:
                 image = self.feedback_image_attachment(attachments)
@@ -1414,9 +1424,11 @@ class GameAssistBot(commands.Bot):
                     logging.info("Could not copy the mirrored file; retaining the refreshed source image URL")
                     embed.set_image(url=image.url)
                     await central_starter.edit(embed=embed)
+            elif _message_embed_matches(central_starter, embed):
+                return
             else:
                 await central_starter.edit(embed=embed)
-            logging.info("Added feedback attachments to mirrored ticket %s", central_thread_id)
+            logging.info("Updated mirrored ticket %s", central_thread_id)
         except (discord.Forbidden, discord.HTTPException, discord.NotFound):
             logging.exception("Could not synchronize attachments for feedback thread %s", thread.id)
 
@@ -1448,6 +1460,10 @@ class GameAssistBot(commands.Bot):
                 raise
             except Exception:
                 logging.exception("Could not synchronize shared feedback tickets")
+            await asyncio.sleep(PUBLIC_DISCORD_REPAIR_INTERVAL_SECONDS)
+
+    async def _broadcast_sync_loop(self) -> None:
+        while not self.is_closed():
             try:
                 await deliver_broadcasts(self)
             except asyncio.CancelledError:
@@ -1551,6 +1567,7 @@ class GameAssistBot(commands.Bot):
 
     async def _guild_sync_loop(self) -> None:
         await self.wait_until_ready()
+        public = self.settings.runtime_profile == "public"
         while not self.is_closed():
             for guild in self.guilds:
                 if (
@@ -1559,37 +1576,123 @@ class GameAssistBot(commands.Bot):
                     and guild.id != self.settings.discord_guild_id
                 ):
                     continue
-                if self.settings.runtime_profile == "public" and destination_available(self.settings, guild.id):
-                    development = await self.cache.get(f"guild:{guild.id}:development-announcements") or {}
-                    if development.get("requested") or (development.get("channel_id") and development.get("panel_version", 0) < 2):
-                        try:
-                            await ensure_development_panel(self, guild)
-                        except Exception:
-                            logging.exception("Development announcement setup failed for guild %s", guild.id)
-                            development.update(requested=False, error="Setup failed. Check the bot's channel and message permissions, then retry.")
-                            await self.cache.set(f"guild:{guild.id}:development-announcements", development, 315360000)
-                with suppress(Exception):
-                    await self.cache.record_guild_installation(guild.id, guild.name, guild.member_count)
-                    await self.sync_first_run_notice(guild)
-                    await self.ensure_about_panel(guild)
-                    if guild.id == self.settings.award_test_guild_id:
-                        needs_activity_channel_repair = (
-                            discord.utils.find(lambda item: item.name == "rep-progress", guild.text_channels) is not None
-                            or discord.utils.find(lambda item: item.name == "activity", guild.text_channels) is None
-                        )
-                        if needs_activity_channel_repair:
-                            await self.ensure_activity_progress_channel(guild)
-                        needs_reputation_channel_repair = (
-                            any(channel.name == "rep-submissions" for channel in guild.forums)
-                            or discord.utils.find(lambda item: item.name == "rep-submissions", guild.text_channels) is None
-                            or discord.utils.find(lambda item: item.name == "rep-review-queue", guild.text_channels) is None
-                        )
-                        if needs_reputation_channel_repair:
-                            await self.ensure_reputation_submission_channels(guild)
-                        await self.ensure_award_panel(guild)
-            await asyncio.sleep(60)
+                try:
+                    if public:
+                        await self._sync_public_guild_setup(guild, repair=True)
+                    else:
+                        await self._sync_guild_resources(guild)
+                except Exception:
+                    logging.exception("Could not repair Discord setup for guild %s", guild.id)
+            await asyncio.sleep(PUBLIC_DISCORD_REPAIR_INTERVAL_SECONDS if public else 60)
 
-    async def ensure_about_panel(self, guild: discord.Guild) -> None:
+    async def apply_discord_setup(
+        self, guild: discord.Guild, *, queue_if_busy: bool = False
+    ) -> bool:
+        if not await self.ensure_about_panel(guild):
+            if queue_if_busy and self.settings.runtime_profile == "public":
+                await self.cache.request_public_discord_setup(guild.id)
+            return False
+        await self.sync_first_run_notice(guild)
+        return True
+
+    async def _sync_guild_resources(self, guild: discord.Guild) -> bool:
+        if self.settings.runtime_profile == "public" and destination_available(self.settings, guild.id):
+            development_key = f"guild:{guild.id}:development-announcements"
+            development = await self.cache.get(development_key) or {}
+            if development.get("requested") or (development.get("channel_id") and development.get("panel_version", 0) < 2):
+                try:
+                    await ensure_development_panel(self, guild)
+                except Exception:
+                    logging.exception("Development announcement setup failed for guild %s", guild.id)
+                    development.update(
+                        requested=False,
+                        error="Setup failed. Check the bot's channel and message permissions, then retry.",
+                    )
+                    await self.cache.set(development_key, development, 315360000)
+
+        await self.cache.record_guild_installation(guild.id, guild.name, guild.member_count)
+        if not await self.apply_discord_setup(guild):
+            return False
+        if guild.id == self.settings.award_test_guild_id:
+            needs_activity_channel_repair = (
+                discord.utils.find(lambda item: item.name == "rep-progress", guild.text_channels) is not None
+                or discord.utils.find(lambda item: item.name == "activity", guild.text_channels) is None
+            )
+            if needs_activity_channel_repair:
+                await self.ensure_activity_progress_channel(guild)
+            needs_reputation_channel_repair = (
+                any(channel.name == "rep-submissions" for channel in guild.forums)
+                or discord.utils.find(lambda item: item.name == "rep-submissions", guild.text_channels) is None
+                or discord.utils.find(lambda item: item.name == "rep-review-queue", guild.text_channels) is None
+            )
+            if needs_reputation_channel_repair:
+                await self.ensure_reputation_submission_channels(guild)
+            await self.ensure_award_panel(guild)
+        return True
+
+    async def _sync_public_guild_setup(self, guild: discord.Guild, *, repair: bool = False) -> bool:
+        async with self._public_setup_lock:
+            revision = await self.cache.get(f"guild:{guild.id}:discord-setup-request")
+            if not repair and not revision:
+                return True
+            if not await self._sync_guild_resources(guild):
+                return False
+            if revision:
+                await self.cache.finish_public_discord_setup(guild.id, revision)
+            return True
+
+    async def _apply_public_setup_request(self, guild_id: int) -> None:
+        guild = self.get_guild(guild_id)
+        if guild is None or guild.unavailable:
+            return
+        try:
+            if not await self._sync_public_guild_setup(guild):
+                await asyncio.sleep(5)
+                await self._sync_public_guild_setup(guild)
+        except Exception:
+            logging.exception("Could not apply queued Discord setup for guild %s", guild_id)
+
+    async def _drain_public_setup_requests(self) -> None:
+        for guild_id in await self.cache.pending_public_discord_setups():
+            await self._apply_public_setup_request(guild_id)
+
+    async def _public_setup_request_loop(self) -> None:
+        await self.wait_until_ready()
+        database_path = self.settings.database_path
+        uses_postgres = database_path.startswith(("postgres://", "postgresql://"))
+        uses_windows_proactor = os.name == "nt" and isinstance(
+            asyncio.get_running_loop(), asyncio.ProactorEventLoop
+        )
+        if not uses_postgres or uses_windows_proactor:
+            # SQLite has no cross-process notifications, and psycopg AsyncConnection
+            # requires a selector loop on Windows. Check only the stored queue.
+            while not self.is_closed():
+                await self._drain_public_setup_requests()
+                await asyncio.sleep(5)
+            return
+
+        import psycopg
+
+        while not self.is_closed():
+            try:
+                async with await psycopg.AsyncConnection.connect(
+                    database_path, autocommit=True, connect_timeout=10,
+                    keepalives_idle=60, keepalives_interval=30, keepalives_count=3,
+                ) as connection:
+                    await connection.execute(f"LISTEN {PUBLIC_DISCORD_SETUP_CHANNEL}")
+                    # Read saved requests after subscribing so changes made
+                    # during startup or a disconnect are also picked up.
+                    await self._drain_public_setup_requests()
+                    async for notification in connection.notifies():
+                        payload = notification.payload
+                        if len(payload) <= 20 and payload.isascii() and payload.isdecimal():
+                            await self._apply_public_setup_request(int(payload))
+            except (psycopg.Error, OSError) as error:
+                logging.warning("Discord setup listener disconnected (%s)", type(error).__name__)
+            if not self.is_closed():
+                await asyncio.sleep(10)
+
+    async def ensure_about_panel(self, guild: discord.Guild) -> bool:
         if (
             self.settings.runtime_profile == "public"
             and guild.id == self.settings.discord_support_guild_id
@@ -1599,16 +1702,17 @@ class GameAssistBot(commands.Bot):
             # guild settings row used by the public install.
             await self.ensure_sc_companion_support_resources(guild)
             await self.sync_sc_companion_category_guides(guild)
-            return
+            return True
         lock = self._shared_setup_locks.setdefault(guild.id, asyncio.Lock())
         async with lock:
             holder = secrets.token_hex(16)
             if not await self.cache.acquire_guild_setup_lease(guild.id, holder):
-                return
+                return False
             try:
                 await self._ensure_about_panel(guild)
             finally:
                 await self.cache.release_guild_setup_lease(guild.id, holder)
+        return True
 
     async def ensure_sc_companion_support_resources(self, guild: discord.Guild) -> None:
         """Remove the retired public-bot category from Peep without provisioning replacements."""
@@ -1706,7 +1810,7 @@ class GameAssistBot(commands.Bot):
             message = min(existing, key=lambda candidate: candidate.id)
         if message is None:
             message = await channel.send(embed=embed)
-        else:
+        elif not _message_embed_matches(message, embed):
             await message.edit(embed=embed)
         await self.cache.set(cache_key, message.id, 315360000)
         for duplicate in existing:
@@ -1893,9 +1997,7 @@ class GameAssistBot(commands.Bot):
                     changed = True
                 await self.configure_marketplace_forum(forum, channel.id)
         if changed:
-            await self.cache.save_guild_bot_settings(
-                guild.id, guild.name, modules, int(configured["configured_by"]), "automatic"
-            )
+            await self.cache.save_generated_guild_channels(configured, modules)
 
     async def ensure_guild_feedback_forum(
         self, guild: discord.Guild, category: discord.CategoryChannel | None = None
@@ -2076,7 +2178,7 @@ class GameAssistBot(commands.Bot):
 
         if message is None:
             message = await channel.send(embed=embed, silent=silent)
-        else:
+        elif (clear_content and message.content) or not _message_embed_matches(message, embed):
             if clear_content:
                 await message.edit(content=None, embed=embed)
             else:
@@ -2151,8 +2253,9 @@ class GameAssistBot(commands.Bot):
                     message = await channel.send(embed=embed, silent=True)
                     logging.info("Created SC Companion Command Guide in guild %s channel %s", guild.id, channel.id)
                 elif self.user is not None and message.author.id == self.user.id:
-                    await message.edit(content=None, embed=embed)
-                    logging.info("Updated SC Companion Command Guide in guild %s channel %s", guild.id, channel.id)
+                    if message.content or not _message_embed_matches(message, embed):
+                        await message.edit(content=None, embed=embed)
+                        logging.info("Updated SC Companion Command Guide in guild %s channel %s", guild.id, channel.id)
                 else:
                     message = await channel.send(embed=embed, silent=True)
                     logging.info("Created owned SC Companion Command Guide in guild %s channel %s", guild.id, channel.id)
@@ -3050,13 +3153,8 @@ class GameAssistBot(commands.Bot):
                 file=discord.File(MARKETPLACE_SHEET_SAMPLE_PATH, filename=MARKETPLACE_SHEET_SAMPLE_FILENAME),
             )
         else:
-            has_sample_image = any(
-                attachment.filename == MARKETPLACE_SHEET_SAMPLE_FILENAME
-                for attachment in store_message.attachments
-            )
-            if has_sample_image:
-                await store_message.edit(embed=store_embed)
-            else:
+            sample_image = discord.utils.get(store_message.attachments, filename=MARKETPLACE_SHEET_SAMPLE_FILENAME)
+            if sample_image is None:
                 await store_message.edit(
                     embed=store_embed,
                     attachments=[
@@ -3066,6 +3164,8 @@ class GameAssistBot(commands.Bot):
                         )
                     ],
                 )
+            elif not _message_embed_matches(store_message, store_embed, attachment=sample_image):
+                await store_message.edit(embed=store_embed)
         await self.cache.set(store_cache_key, store_message.id, 315360000)
         duplicate_count = 0
         for duplicate in store_messages:
@@ -3078,10 +3178,11 @@ class GameAssistBot(commands.Bot):
                 duplicate_count += 1
             except (discord.NotFound, discord.Forbidden, discord.HTTPException):
                 logging.warning("Could not remove duplicate marketplace store guide %s", duplicate.id)
-        with suppress(discord.Forbidden, discord.HTTPException):
-            await thread.edit(pinned=True, reason="Keep the marketplace guide visible")
+        if not thread.flags.pinned:
+            with suppress(discord.Forbidden, discord.HTTPException):
+                await thread.edit(pinned=True, reason="Keep the marketplace guide visible")
         logging.info(
-            "Updated marketplace store guide %s in guild %s thread %s; removed %s duplicate(s)",
+            "Checked marketplace store guide %s in guild %s thread %s; removed %s duplicate(s)",
             store_message.id,
             thread.guild.id,
             thread.id,
@@ -3179,7 +3280,8 @@ class GameAssistBot(commands.Bot):
                     reason="Refresh the marketplace guide",
                 )
             starter = await thread.fetch_message(thread.id)
-            await starter.edit(embed=embed)
+            if not _message_embed_matches(starter, embed):
+                await starter.edit(embed=embed)
         await self.sync_marketplace_store_guide_message(
             thread,
             command_channel_id,
@@ -5032,6 +5134,12 @@ class GameAssistBot(commands.Bot):
             self._loot_review_task.cancel()
         if self._feedback_sync_task:
             self._feedback_sync_task.cancel()
+        if self._broadcast_sync_task:
+            self._broadcast_sync_task.cancel()
+        if self._public_setup_task:
+            self._public_setup_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._public_setup_task
         for task in self._shared_recovery_tasks.values():
             task.cancel()
         await self.sources.close()
@@ -7350,7 +7458,7 @@ class NativeAdminModuleSelect(discord.ui.Select):
         for key in modules:
             modules[key]["enabled"] = key in enabled
         await bot.cache.save_guild_bot_settings(interaction.guild.id, interaction.guild.name, modules, interaction.user.id)
-        await bot.ensure_about_panel(interaction.guild)
+        await bot.apply_discord_setup(interaction.guild, queue_if_busy=True)
         pending = len(await bot.cache.pending_review_requests()) if interaction.guild.id == bot.settings.discord_guild_id else 0
         refreshed = await bot.cache.guild_bot_settings(interaction.guild.id)
         mode = str((refreshed or {}).get("channel_setup_mode") or "manual")
@@ -7384,7 +7492,7 @@ class ChannelSetupChoiceView(discord.ui.View):
         # This creates the shared About and Feedback destinations only after the
         # manager chooses a setup mode. Automatic mode also creates enabled
         # feature channels; manual mode leaves those assignments to the wizard.
-        await bot.ensure_about_panel(interaction.guild)
+        await bot.apply_discord_setup(interaction.guild, queue_if_busy=True)
         await interaction.edit_original_response(
             embed=build_native_admin_embed(interaction.guild, self.modules),
             view=NativeAdminView(self.modules, mode, awards_available=_award_test_guild(interaction, interaction.client), development_available=destination_available(interaction.client.settings, interaction.guild_id)),
@@ -7513,7 +7621,7 @@ class ManualChannelWizardView(discord.ui.View):
             next_view = ManualChannelWizardView(self.modules, next_index)
             await interaction.edit_original_response(embed=next_view.embed(), view=next_view)
             return
-        await bot.ensure_about_panel(interaction.guild)
+        await bot.apply_discord_setup(interaction.guild, queue_if_busy=True)
         embed = build_native_admin_embed(interaction.guild, self.modules)
         embed.description = "Manual channel setup is complete. You can change these choices at any time."
         await interaction.edit_original_response(embed=embed, view=NativeAdminView(self.modules, "manual", awards_available=_award_test_guild(interaction, interaction.client), development_available=destination_available(interaction.client.settings, interaction.guild_id)))
@@ -7991,6 +8099,12 @@ async def respond_with_admin_panel(interaction: discord.Interaction) -> None:
     )
 
 
+@app_commands.command(name="setup", description="Open SC Companion setup for this server.")
+@app_commands.guild_only()
+async def setup_command(interaction: discord.Interaction) -> None:
+    await respond_with_admin_panel(interaction)
+
+
 @admin_group.command(name="panel", description="Open this server's native bot administration panel.")
 async def admin_panel_command(interaction: discord.Interaction) -> None:
     await respond_with_admin_panel(interaction)
@@ -8032,7 +8146,7 @@ async def admin_channel_command(interaction: discord.Interaction, module: str,
     modules = normalize_module_settings(stored.get("modules") if stored else None)
     modules[key]["channel_id"] = channel.id if channel else None
     await bot.cache.save_guild_bot_settings(interaction.guild.id, interaction.guild.name, modules, interaction.user.id)
-    await bot.ensure_about_panel(interaction.guild)
+    await bot.apply_discord_setup(interaction.guild, queue_if_busy=True)
     await interaction.response.send_message(f"{BOT_MODULES[key]['label']} now works " +
                                             (f"in {channel.mention}." if channel else "in any channel."), ephemeral=True)
 
@@ -10930,10 +11044,25 @@ def build_commands_reference_embeds(settings: Settings | None = None) -> list[di
     return embeds
 
 
-def _message_embed_matches(message: discord.Message, embed: discord.Embed) -> bool:
+def _message_embed_matches(
+    message: discord.Message,
+    embed: discord.Embed,
+    *,
+    attachment: discord.Attachment | None = None,
+) -> bool:
     if len(message.embeds) != 1:
         return False
-    return message.embeds[0].to_dict() == embed.to_dict()
+    current = message.embeds[0].to_dict()
+    expected = embed.to_dict()
+    if not expected.get("flags") and current.get("flags") == 0:
+        current.pop("flags")
+        expected.pop("flags", None)
+    if attachment is not None:
+        # Discord resolves attachment URLs and adds image dimensions on read.
+        current_image = current.get("image", {}).get("url", "")
+        if current_image and urlsplit(current_image).path == urlsplit(attachment.url).path:
+            current["image"] = expected["image"]
+    return current == expected
 
 
 def build_command_channel_directory_embed(settings: Settings) -> discord.Embed:
