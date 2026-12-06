@@ -4240,14 +4240,10 @@ async def export_my_inventory(
     workbook = Workbook()
     sheet = workbook.active
     sheet.title = "Station Inventory"
-    headers = ["Location", "Category", "Item Type", "Quantity", "Name", "Size", "Quality", "Volume SCU", "Notes"]
+    headers = ["Location", "Category", "Item Type", "Quantity", "Name", "Size", "Quality", "Volume SCU"]
     if selling:
-        headers.extend([
-            "Average UEX Terminal Sell Price (aUEC)",
-            "Average UEX Player Seller Price (aUEC)",
-            "My price",
-            "Estimated Sell Total (aUEC)",
-        ])
+        headers.extend(["Average UEX Player Seller Price (aUEC)", "My price"])
+    headers.append("Notes")
     sheet.append([title])
     sheet["A1"].data_type = "s"
     sheet.merge_cells(start_row=1, start_column=1, end_row=1, end_column=len(headers))
@@ -4262,6 +4258,7 @@ async def export_my_inventory(
     sheet.append(headers)
     header_row = sheet.max_row
     multiplier = 1 - Decimal(str(seller_discount or 0)) / 100
+    catalog_rows: dict[str, tuple[str, int]] = {}
     for item in items:
         row = [
                 item["location"],
@@ -4272,10 +4269,10 @@ async def export_my_inventory(
                 item["item_size"] or "",
                 item["quality"] if item["quality"] is not None else "",
                 item["volume_scu"] if item["volume_scu"] is not None else "",
-                "",
             ]
         if selling:
-            normalized_name = " ".join(re.sub(r"[^a-z0-9]+", " ", str(item["name"]).casefold()).split())
+            name = str(item["name"])
+            normalized_name = " ".join(re.sub(r"[^a-z0-9]+", " ", name.casefold()).split())
             comparison = price_comparisons.get(normalized_name, {})
             terminal_price = comparison.get("terminal_average")
             player_price = comparison.get("player_average")
@@ -4284,12 +4281,9 @@ async def export_my_inventory(
                 (Decimal(str(selected_price)) * multiplier).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
                 if selected_price is not None else None
             )
-            row.extend([
-                terminal_price,
-                player_price,
-                my_price,
-                my_price * Decimal(str(item["quantity"])) if my_price is not None else None,
-            ])
+            row.extend([player_price, my_price])
+            catalog_rows.setdefault(name.casefold(), (name, sheet.max_row + 1))
+        row.append("")
         sheet.append(row)
     edge = Side(style="thin", color="D1D5DB")
     border = Border(left=edge, right=edge, top=edge, bottom=edge)
@@ -4302,18 +4296,28 @@ async def export_my_inventory(
             cell.border = border
             if is_header:
                 cell.font = Font(bold=True, color="253447")
-            elif selling and cell.column >= 10:
+            elif selling and headers[cell.column - 1] in {"Average UEX Player Seller Price (aUEC)", "My price"}:
                 cell.number_format = "#,##0.00"
     if selling:
         for cell in sheet[2][:2]:
             cell.border = border
+        link = sheet.cell(row=2, column=len(headers), value="Make a Cart")
+        _inventory_workbook_link(link, "Cart")
+        _add_inventory_cart(
+            workbook,
+            sheet.title,
+            get_column_letter(headers.index("My price") + 1),
+            sorted(catalog_rows.values(), key=lambda item: item[0].casefold()),
+            border,
+        )
     sheet["A1"].border = border
     sheet.sheet_view.showGridLines = False
     sheet.freeze_panes = f"A{header_row + 1}"
     sheet.auto_filter.ref = f"A{header_row}:{get_column_letter(len(headers))}{sheet.max_row}"
     for index, column in enumerate(sheet.iter_cols(min_row=header_row), 1):
         max_length = max(len(str(cell.value or "")) for cell in column)
-        sheet.column_dimensions[get_column_letter(index)].width = min(max(max_length + 4, 12), 52)
+        min_width = 17 if selling and index == len(headers) else 12
+        sheet.column_dimensions[get_column_letter(index)].width = min(max(max_length + 4, min_width), 52)
     output = BytesIO()
     workbook.save(output)
     return Response(
@@ -4321,6 +4325,97 @@ async def export_my_inventory(
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": f'attachment; filename="{safe_filename}"'},
     )
+
+
+def _inventory_workbook_link(cell, sheet_name: str) -> None:
+    from openpyxl.styles import Alignment
+    from openpyxl.utils import quote_sheetname
+    from openpyxl.worksheet.hyperlink import Hyperlink
+
+    cell.hyperlink = Hyperlink(ref=cell.coordinate, location=f"{quote_sheetname(sheet_name)}!A1")
+    cell.style = "Hyperlink"
+    cell.alignment = Alignment(horizontal="right")
+
+
+def _add_inventory_cart(
+    workbook, inventory_name: str, price_column: str, catalog_rows: list[tuple[str, int]], border
+) -> None:
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import quote_sheetname
+    from openpyxl.worksheet.datavalidation import DataValidation
+
+    cart = workbook.create_sheet("Cart")
+    cart.merge_cells("A1:D1")
+    cart["A1"] = "Buyer Cart"
+    cart["A1"].font = Font(size=24, bold=True, color="FFFFFF")
+    cart["A1"].fill = PatternFill("solid", fgColor="253447")
+    cart["A1"].alignment = Alignment(vertical="center", indent=1)
+    cart.row_dimensions[1].height = 38
+    cart["A2"] = "Buyer name"
+    cart["A2"].font = Font(bold=True)
+    cart.merge_cells("B2:C2")
+    input_fill = PatternFill("solid", fgColor="E8F0FB")
+    cart["B2"].fill = input_fill
+    cart["B2"].border = border
+    cart["D2"] = "Back to inventory"
+    _inventory_workbook_link(cart["D2"], inventory_name)
+    cart.merge_cells("A3:D3")
+    cart["A3"] = (
+        "Choose from the dropdown or type an item name, then enter a quantity."
+        if catalog_rows else "There are no items in this export."
+    )
+    cart["A4"] = "Priced total (aUEC)"
+    cart["A4"].font = Font(bold=True)
+    first_line, last_line = 6, 35
+    subtotal_range = f"D{first_line}:D{last_line}"
+    cart["D4"] = f'=IF(COUNT({subtotal_range})=0,"",SUM({subtotal_range}))'
+    cart["D4"].font = Font(bold=True)
+    cart["D4"].number_format = "#,##0.00"
+    for column, header in enumerate(("Item", "Quantity", "My price", "Subtotal (aUEC)"), 1):
+        cell = cart.cell(row=5, column=column, value=header)
+        cell.font = Font(bold=True, color="253447")
+        cell.fill = PatternFill("solid", fgColor="DCE4ED")
+        cell.border = border
+
+    if catalog_rows:
+        inventory_ref = quote_sheetname(inventory_name)
+        for index, (name, inventory_row) in enumerate(catalog_rows, 2):
+            cart.cell(row=index, column=8, value=name).data_type = "s"
+            price_ref = f"{inventory_ref}!{price_column}{inventory_row}"
+            cart.cell(row=index, column=9, value=f'=IF(ISNUMBER({price_ref}),{price_ref},"Price unavailable")')
+        last_catalog_row = len(catalog_rows) + 1
+        names = f"$H$2:$H${last_catalog_row}"
+        prices = f"$I$2:$I${last_catalog_row}"
+        picker = DataValidation(type="list", formula1=names, allow_blank=True, showErrorMessage=True)
+        picker.errorTitle = "Choose an inventory item"
+        picker.error = "Select an item from the list or type its exact name."
+        cart.add_data_validation(picker)
+        picker.add(f"A{first_line}:A{last_line}")
+        for row in range(first_line, last_line + 1):
+            exact_name = f'SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(A{row},"~","~~"),"*","~*"),"?","~?")'
+            cart[f"C{row}"] = (
+                f'=IF(A{row}="","",IFERROR(INDEX({prices},MATCH({exact_name},{names},0)),"Unknown item"))'
+            )
+            cart[f"D{row}"] = f'=IF(AND(ISNUMBER(B{row}),B{row}>0,ISNUMBER(C{row})),ROUND(B{row}*C{row},2),"")'
+        quantity = DataValidation(type="decimal", operator="greaterThan", formula1=0, allow_blank=True, showErrorMessage=True)
+        quantity.error = "Enter a quantity greater than zero."
+        cart.add_data_validation(quantity)
+        quantity.add(f"B{first_line}:B{last_line}")
+
+    for row in cart.iter_rows(min_row=first_line, max_row=last_line, max_col=4):
+        for cell in row:
+            cell.border = border
+            if cell.column <= 2:
+                cell.fill = input_fill
+            else:
+                cell.fill = PatternFill("solid", fgColor="FFFFFF" if cell.row % 2 == 0 else "F2F2F2")
+                cell.number_format = "#,##0.00"
+    for column, width in {"A": 53, "B": 14, "C": 22, "D": 22}.items():
+        cart.column_dimensions[column].width = width
+    for column in ("H", "I"):
+        cart.column_dimensions[column].hidden = True
+    cart.sheet_view.showGridLines = False
+    cart.freeze_panes = f"A{first_line}"
 
 
 @app.put("/api/me/inventory/{item_id}")

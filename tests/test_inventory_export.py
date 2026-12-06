@@ -67,7 +67,8 @@ def test_inventory_export_filters_categories_blanks_notes_and_adds_sell_prices(m
         )
     )
 
-    sheet = load_workbook(BytesIO(response.body), data_only=False).active
+    workbook = load_workbook(BytesIO(response.body))
+    sheet = workbook.active
     assert sheet["A1"].value == "My Everus - Weapons"
     assert sheet["A1"].font.bold and sheet["A1"].font.sz == 24
     assert sheet["B2"].value == (None if discount is None else discount / 100)
@@ -75,26 +76,33 @@ def test_inventory_export_filters_categories_blanks_notes_and_adds_sell_prices(m
     assert "Updated At" not in headers
     assert headers[:6] == ["Location", "Category", "Item Type", "Quantity", "Name", "Size"]
     assert "Selected Sell Price (aUEC)" not in headers
-    assert headers[-4:] == [
-        "Average UEX Terminal Sell Price (aUEC)",
-        "Average UEX Player Seller Price (aUEC)",
-        "My price",
-        "Estimated Sell Total (aUEC)",
-    ]
+    assert headers[8:] == ["Average UEX Player Seller Price (aUEC)", "My price", "Notes"]
     assert sheet.max_row == 4
     assert sheet["D4"].value == 2
     assert sheet["E4"].value == "FS-9 LMG"
     assert sheet["F4"].value is None
-    assert sheet["I4"].value is None
-    assert sheet["J4"].value == 125.5
-    assert sheet["K4"].value == 500
-    assert sheet["L4"].value == price
-    assert sheet["M4"].value == price * 2
-    assert sheet["M4"].border.left.style == "thin"
+    assert sheet["I4"].value == 500
+    assert sheet["J4"].value == price
+    assert sheet["K4"].value is None
+    assert sheet["K4"].border.left.style == "thin"
+    assert sheet["K2"].value == "Make a Cart"
+    assert sheet["K2"].hyperlink.location == "'Cart'!A1"
     assert sheet.freeze_panes == "A4"
-    assert sheet.auto_filter.ref == "A3:M4"
+    assert sheet.auto_filter.ref == "A3:K4"
     assert response.headers["content-disposition"] == 'attachment; filename="My Everus - Weapons.xlsx"'
     assert parse_store_inventory_xlsx(response.body).items[0].price == str(price)
+
+    cart = workbook["Cart"]
+    assert cart["A2"].value == "Buyer name" and cart["B2"].value is None
+    assert cart["D2"].hyperlink.location == "'Station Inventory'!A1"
+    assert cart["H2"].value == "FS-9 LMG"
+    assert "'Station Inventory'!J4" in cart["I2"].value
+    picker, quantity = cart.data_validations.dataValidation
+    assert picker.type == "list" and str(picker.sqref) == "A6:A35" and picker.formula1 == "$H$2:$H$2"
+    assert quantity.operator == "greaterThan" and str(quantity.sqref) == "B6:B35"
+    assert "INDEX(" in cart["C6"].value
+    assert "ROUND(B6*C6,2)" in cart["D6"].value
+    assert "SUM(D6:D35)" in cart["D4"].value
 
 
 def test_inventory_export_backfills_blank_types_before_filtering(tmp_path, monkeypatch) -> None:
@@ -111,8 +119,13 @@ def test_inventory_export_backfills_blank_types_before_filtering(tmp_path, monke
             location=None, category=["Weapons"], query=None, sort_by="name",
             filename="inventory.xlsx", item_type="Primary", user=SimpleNamespace(id=7),
         )
-        sheet = load_workbook(BytesIO(response.body), read_only=True).active
-        assert [(row[2], row[4]) for row in list(sheet.values)[2:]] == [("Primary", "Novian Crossbow")]
+        workbook = load_workbook(BytesIO(response.body), read_only=True)
+        assert workbook.sheetnames == ["Station Inventory"]
+        sheet = workbook.active
+        title, headers, *rows = sheet.values
+        assert title[0] == "inventory"
+        assert headers == ("Location", "Category", "Item Type", "Quantity", "Name", "Size", "Quality", "Volume SCU", "Notes")
+        assert [(row[2], row[4]) for row in rows] == [("Primary", "Novian Crossbow")]
 
         saved = {item["name"]: item["item_type"] for item in await cache.user_inventory_items(7)}
         assert saved == {

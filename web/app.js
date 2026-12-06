@@ -2982,7 +2982,7 @@ function chooseInventoryExportOptions(facets, hasSearchFilters) {
           <input type="number" min="0" max="100" step="any" placeholder="Optional, e.g. 50" data-inventory-export-discount>
         </label>
       </div>
-      <p class="inventory-export-help">My price uses the UEX player-seller average when available, or the terminal buyback average. A seller discount reduces that price.</p>
+      <p class="inventory-export-help">My price uses the UEX player-seller average when available, or the terminal buyback average. Selling exports include a buyer cart.</p>
       ${hasSearchFilters ? `<label class="inventory-export-selling"><input type="checkbox" data-inventory-export-search> <span>Include current search and item type filters</span></label>` : ""}
       <label class="inventory-export-station"><span>Station to export</span>
         <select data-inventory-export-location>
