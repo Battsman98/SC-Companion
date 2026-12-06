@@ -306,6 +306,7 @@ let savedBlueprintNames = new Set();
 let blueprintScannerStream = null;
 const blueprintScannerCrop = { x: 0.1, y: 0.1, width: 0.8, height: 0.8 };
 let inventoryMaterialTotals = new Map();
+let inventoryTypeFilters = new Map();
 let savedShipTypes = new Map();
 let inventoryScannerStream = null;
 let inventoryScannerCrop = null;
@@ -401,7 +402,7 @@ const shipDisplayPrefixes = [
 setupInventoryScannerOverlay();
 setupStaticInventorySelects();
 setupInventoryCatalogAutocomplete();
-setupInventorySearchEnterKey();
+setupInventorySearch();
 setupLootItemAutocomplete();
 setupWikeloAutocomplete();
 setupLootReportForm();
@@ -1990,18 +1991,22 @@ async function loadSavedBlueprints(options = {}) {
 async function loadInventory() {
   if (!currentUser.authenticated) {
     inventoryMaterialTotals = new Map();
+    inventoryTypeFilters = new Map();
+    syncInventoryTypeFilter();
     outputs.inventory.innerHTML = stateMessage("Log in with Discord to track station inventory.");
     return;
   }
   outputs.inventory.innerHTML = stateMessage("Loading inventory...");
   try {
     await api("/api/me/inventory/merge-duplicates", { method: "POST" });
-    await loadInventoryFacets();
-    const params = inventoryFilterParams();
-    const [items, allItems] = await Promise.all([
-      api(`/api/me/inventory?${params}`),
-      params ? api("/api/me/inventory?sort_by=name") : api(`/api/me/inventory?${params}`),
+    const [facets, allItems] = await Promise.all([
+      loadInventoryFacets(),
+      api("/api/me/inventory?sort_by=name"),
     ]);
+    inventoryTypeFilters = inventoryTypesByCategory(allItems, facets.item_types || []);
+    syncInventoryTypeFilter();
+    const params = inventoryFilterParams();
+    const items = params && params !== "sort_by=name" ? await api(`/api/me/inventory?${params}`) : allItems;
     inventoryMaterialTotals = inventoryTotals(allItems);
     if (!items.length) {
       outputs.inventory.innerHTML = stateMessage("No inventory items found.");
@@ -2020,7 +2025,34 @@ async function loadInventoryFacets() {
   const facets = await api("/api/me/inventory/facets");
   syncSelectOptions(document.querySelector("#inventoryLocationFilter"), facets.locations || []);
   syncSelectOptions(document.querySelector("#inventoryCategoryFilter"), facets.categories || []);
-  syncSelectOptions(document.querySelector("#inventoryTypeFilter"), facets.item_types || []);
+  return facets;
+}
+
+function inventoryTypesByCategory(items, allTypes) {
+  const byCategory = new Map([["", new Set(allTypes)]]);
+  for (const item of items) {
+    const type = String(item.item_type || "").trim();
+    if (!type) continue;
+    const category = normalizeInventoryMergeKey(item.category);
+    if (!byCategory.has(category)) byCategory.set(category, new Set());
+    byCategory.get(category).add(type);
+    byCategory.get("").add(type);
+  }
+  return byCategory;
+}
+
+function syncInventoryTypeFilter() {
+  const selected = normalizeInventoryMergeKey(document.querySelector("#inventoryCategoryFilter")?.value);
+  const taxonomyKey = selected === "personal weapons" ? "weapons" : selected;
+  const category = inventoryCategories.find((name) => normalizeInventoryMergeKey(name) === taxonomyKey);
+  const knownTypes = category ? inventoryCategoryTypes[category] : [];
+  const savedTypes = inventoryTypeFilters.get(selected) || [];
+  const types = new Map();
+  for (const type of [...savedTypes, ...knownTypes]) types.set(type.toLowerCase(), type);
+  syncSelectOptions(
+    document.querySelector("#inventoryTypeFilter"),
+    [...types.values()].sort((a, b) => a.localeCompare(b)),
+  );
 }
 
 function syncSelectOptions(select, values) {
@@ -2196,8 +2228,9 @@ function setupInventoryCatalogAutocomplete() {
   syncCategoryRequirement();
 }
 
-function setupInventorySearchEnterKey() {
+function setupInventorySearch() {
   const form = document.querySelector('form[data-action="inventorySearch"]');
+  form?.querySelector("#inventoryCategoryFilter")?.addEventListener("change", syncInventoryTypeFilter);
   const query = form?.querySelector('[name="query"]');
   if (!form || !query) return;
   query.addEventListener("keydown", (event) => {
@@ -3045,7 +3078,6 @@ async function clearInventory({ location, label }) {
   outputs.inventory.innerHTML = stateMessage(`Clearing ${label}...`);
   try {
     const payload = await api("/api/me/inventory/clear", { method: "POST", body: { location } });
-    await loadInventoryFacets();
     await loadInventory();
     outputs.inventory.insertAdjacentHTML(
       "afterbegin",
