@@ -26,6 +26,91 @@ from src.web import (
 )
 
 
+@pytest.mark.parametrize(
+    ("query", "name", "item_type", "size"),
+    [
+        ("eclipse", "Eclipse", "Power Plants", "2"),
+        ("eclip", "Eclipse", "Power Plants", "2"),
+        ("glacier", "Glacier", "Coolers", "1"),
+        ("glacie", "Glacier", "Coolers", "1"),
+        ("eclipse nightbreak", "Eclipse Nightbreak Livery", "Liveries", "1"),
+    ],
+)
+def test_manual_inventory_component_suggestions(query: str, name: str, item_type: str, size: str) -> None:
+    suggestions = asyncio.run(
+        web_module.inventory_catalog_suggestions(query, category="Components", limit=1, user=None)
+    )
+
+    assert [(item["name"], item["category"], item["item_type"], item["item_size"]) for item in suggestions] == [
+        (name, "Components", item_type, size),
+    ]
+
+
+def test_inventory_scanner_and_manual_entry_use_attachment_type() -> None:
+    async def run() -> None:
+        title = "250-E Laser Pointer"
+        lookups = await _inventory_scanner_lookups(title, None, category="Weapons", item_type="Attachments")
+        items = await _match_inventory_scanner_text(title, "Everus Harbor", "Weapons", 0.88, None, lookups)
+        manual = await web_module.inventory_catalog_suggestions(title, category="Weapons", limit=1, user=None)
+
+        assert [(item["name"], item["item_type"]) for item in items] == [(title, "Attachments")]
+        assert [(item["name"], item["item_type"]) for item in manual] == [(title, "Attachments")]
+
+    asyncio.run(run())
+
+
+def test_inventory_uses_core_and_finds_saved_rows_without_item_types(tmp_path, monkeypatch) -> None:
+    async def run() -> None:
+        cache = await SQLiteCache.create(str(tmp_path / "inventory.sqlite3"))
+        monkeypatch.setattr(web_module, "state", lambda: SimpleNamespace(cache=cache))
+        user = SimpleNamespace(id=42)
+        await cache.save_user_inventory_item(user.id, "Black Prism (8x Telescopic)", "Weapons", "New Babbage", 1)
+        await cache.save_user_inventory_item(user.id, "FS-9 LMG", "Weapons", "New Babbage", 1)
+        await cache.save_user_inventory_item(user.id, "ADP Core", "Armor", "New Babbage", 1)
+
+        facets = await web_module.my_inventory_facets(user=user)
+        assert facets["item_types"] == ["Attachments", "Core"]
+
+        await cache.save_user_inventory_item(
+            user.id, "Legacy Core", "Armor", "New Babbage", 1, item_type="Torso Armor",
+        )
+        attachments = await web_module.my_inventory(item_type="Attachments", user=user)
+        cores = await web_module.my_inventory(category="Armor", item_type="Core", user=user)
+        assert [(item["name"], item["item_type"]) for item in attachments] == [
+            ("Black Prism (8x Telescopic)", "Attachments"),
+        ]
+        assert [(item["name"], item["item_type"]) for item in cores] == [
+            ("ADP Core", "Core"), ("Legacy Core", "Core"),
+        ]
+
+        lookups = await _inventory_scanner_lookups("ADP Core", None, category="Armor", item_type="Core")
+        scanned = await _match_inventory_scanner_text("ADP Core", "New Babbage", "Armor", 0.88, None, lookups)
+        suggested = await web_module.inventory_catalog_suggestions("ADP Core", category="Armor", limit=1, user=user)
+        assert [(item["name"], item["item_type"]) for item in scanned] == [("ADP Core", "Core")]
+        assert [(item["name"], item["item_type"]) for item in suggested] == [("ADP Core", "Core")]
+        await cache.close()
+
+    asyncio.run(run())
+
+
+def test_inventory_text_import_returns_more_than_five_matched_titles() -> None:
+    titles = [
+        "250-E Laser Pointer",
+        "Black Prism (8x Telescopic)",
+        "Brightspot Flashlight Purple",
+        "Cambio-Lite SRT Attachment",
+        "LifeGuard Medical Attachment",
+        "TruHold Tractor Beam Attachment",
+    ]
+    request = web_module.InventoryTextImportRequest(
+        text="\n".join(titles), default_location="Everus Harbor", default_category="Weapons", scanner_mode=True,
+    )
+
+    result = asyncio.run(web_module.import_inventory_from_text(request, user=None))
+
+    assert {item["name"] for item in result["items"]} == set(titles)
+
+
 def test_inventory_scanner_diagnostics_store_metadata_without_images(tmp_path) -> None:
     async def run() -> None:
         cache = await SQLiteCache.create(str(tmp_path / "scanner.sqlite3"))
@@ -154,7 +239,7 @@ def test_user_inventory_round_trip_and_transfer(tmp_path) -> None:
     asyncio.run(run())
 
 
-def test_user_inventory_filters_type_size_and_case_insensitive_station(tmp_path) -> None:
+def test_user_inventory_filters_type_size_and_case_insensitive_station(tmp_path, monkeypatch) -> None:
     async def run() -> None:
         cache = await SQLiteCache.create(str(tmp_path / "bot.sqlite3"))
         await cache.save_user_inventory_item(
@@ -175,6 +260,15 @@ def test_user_inventory_filters_type_size_and_case_insensitive_station(tmp_path)
             item_type="Weapons",
             item_size="2",
         )
+        await cache.save_user_inventory_item(
+            user_id=42,
+            item_name="Black Prism (8x Telescopic)",
+            category="Personal Weapons",
+            location="Port Tressler",
+            quantity=1,
+            item_type="IronSight",
+            item_size="2",
+        )
 
         matches = await cache.user_inventory_items(
             42,
@@ -186,6 +280,9 @@ def test_user_inventory_filters_type_size_and_case_insensitive_station(tmp_path)
         assert [item["name"] for item in matches] == ["250-E Laser Pointer"]
         lowercase_matches = await cache.user_inventory_items(42, query="laser pointer")
         assert [item["name"] for item in lowercase_matches] == ["250-E Laser Pointer"]
+        monkeypatch.setattr(web_module, "state", lambda: SimpleNamespace(cache=cache))
+        web_matches = await web_module.my_inventory(item_type=" attachments ", user=SimpleNamespace(id=42))
+        assert [item["name"] for item in web_matches] == ["250-E Laser Pointer", "Black Prism (8x Telescopic)"]
         assert await cache.user_inventory_facets(42) == {
             "locations": ["Everus Harbor", "Port Tressler"],
             "categories": ["Personal Weapons"],
@@ -936,6 +1033,34 @@ def test_inventory_scanner_rejects_ambiguous_variant_matches_for_review() -> Non
     accepted = _inventory_scanner_accepted_matches(matches, 0.72)
 
     assert accepted == []
+
+
+@pytest.mark.parametrize(
+    ("scanned", "name"),
+    [
+        ("0T8-RF（8x Telescopic)", "OT8-RF (8x Telescopic)"),
+        ("0T8-RF“Scorched”（8xTelescopic)", 'OT8-RF "Scorched" (8x Telescopic)'),
+        ("OT8-RF Scorchecl (8x Telescopic)", 'OT8-RF "Scorched" (8x Telescopic)'),
+    ],
+)
+def test_inventory_scanner_recovers_ot8_rf_ocr_and_preserves_its_variant(scanned: str, name: str) -> None:
+    async def run() -> None:
+        lookups = await _inventory_scanner_lookups(scanned, None, candidate_limit=1, category="Weapons")
+        items = await _match_inventory_scanner_text(scanned, "New Babbage", "Weapons", 0.88, None, lookups)
+        assert [item["name"] for item in items] == [name]
+
+    asyncio.run(run())
+
+
+def test_inventory_scanner_requires_a_scorched_match_when_the_title_has_that_variant() -> None:
+    base = SimpleNamespace(name="OT8-RF (8x Telescopic)")
+    scorched = SimpleNamespace(name='OT8-RF "Scorched" (8x Telescopic)')
+
+    accepted = _inventory_scanner_accepted_matches(
+        [(base, 0.99), (scorched, 0.94)], 0.88, 'OT8-RF “Scorched” (8x Telescopic)',
+    )
+
+    assert accepted == [(scorched, 0.94)]
 
 
 def test_live_scanner_sample_uses_local_catalog_for_compact_ocr_titles() -> None:

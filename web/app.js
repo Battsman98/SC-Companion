@@ -313,7 +313,6 @@ let inventoryScannerDrag = null;
 let inventoryScannerTimer = null;
 let inventoryImportItems = [];
 let inventoryScannerHistory = [];
-let inventoryScannerPendingReview = null;
 let inventoryScannerStatus = "";
 let inventoryScannerInFlight = 0;
 // Keep one request in flight per browser. Each ONNX OCR engine uses the
@@ -353,9 +352,9 @@ if (inventoryScannerSpacingInput?.value === "3500") inventoryScannerSpacingInput
 if (inventoryScannerSpacingInput) inventoryScannerSpacingInput.min = "250";
 const inventoryScannerCropKey = "gameAssist.inventoryScannerCrop.tooltipAnchor.v5";
 const inventoryCategoryTypes = {
-  Armor: ["Helmet", "Torso Armor", "Arm Armor", "Leg Armor", "Backpack", "Undersuit"],
+  Armor: ["Helmet", "Core", "Arm Armor", "Leg Armor", "Backpack", "Undersuit"],
   Clothing: ["Hat", "Jacket", "Shirt", "Pants", "Footwear", "Gloves"],
-  Weapons: ["Primary", "Sidearm", "Melee", "Attachments"],
+  Weapons: ["Primary", "Sidearm", "Melee", "Special", "Attachments"],
   Utility: ["Medical", "Multitool", "Tool", "Mining", "Salvage", "Container"],
   Ammunition: ["Magazine", "Battery", "Ammunition"],
   Components: [
@@ -2021,6 +2020,7 @@ async function loadInventoryFacets() {
   const facets = await api("/api/me/inventory/facets");
   syncSelectOptions(document.querySelector("#inventoryLocationFilter"), facets.locations || []);
   syncSelectOptions(document.querySelector("#inventoryCategoryFilter"), facets.categories || []);
+  syncSelectOptions(document.querySelector("#inventoryTypeFilter"), facets.item_types || []);
 }
 
 function syncSelectOptions(select, values) {
@@ -2732,7 +2732,6 @@ function showScannerWorkInProgressNotice(scannerName) {
 function bindInventoryCategoryMenus(target) {
   target.querySelectorAll("[data-inventory-category-select]").forEach((select) => {
     select.addEventListener("change", () => syncInventoryTypeSelectForCategory(select));
-    syncInventoryTypeSelectForCategory(select);
   });
 }
 
@@ -2895,7 +2894,7 @@ function nullableNumber(value) {
 
 function inventoryFilterParams() {
   const form = document.querySelector('form[data-action="inventorySearch"]');
-  return form ? queryParams(Object.fromEntries(new FormData(form).entries()), ["query", "location", "category", "sort_by"]) : "";
+  return form ? queryParams(Object.fromEntries(new FormData(form).entries()), ["query", "location", "category", "item_type", "sort_by"]) : "";
 }
 
 async function exportInventory() {
@@ -3095,7 +3094,7 @@ function renderInventoryImportItems(payload, options = {}) {
   if (options.scannerMode) {
     inventoryScannerStatus = payload.scan_status || inventoryScannerStatus || "Scanning hover tooltip.";
     if (options.recordHistory !== false) {
-      addInventoryScannerHistory(payload, countedScannerItems, options.captureToken || "");
+      addInventoryScannerHistory(payload, countedScannerItems, options.historyToken || options.captureToken || "");
     }
   }
   const ocrWarning = payload.ocr_available === false
@@ -3105,10 +3104,12 @@ function renderInventoryImportItems(payload, options = {}) {
   const diagnostics = renderInventoryScannerDiagnostics(payload.diagnostics);
   const textPreview = options.scannerMode ? "" : renderOcrTextPreview(payload.ocr_text);
   const totalQuantity = items.reduce((sum, item) => sum + Number(item.quantity || 1), 0);
-  if (options.liveScan) {
-    const liveMessage = items.length
-      ? stateMessage(`${totalQuantity} scanned across ${items.length} unique item${items.length === 1 ? "" : "s"}. Keep scanning, then Stop to review and save.`)
-      : stateMessage("Scanning. Hover the next item and wait a few seconds.");
+  if (options.liveScan || (options.scannerMode && (inventoryScannerStream || inventoryScannerStopping))) {
+    const liveMessage = inventoryScannerStopping
+      ? stateMessage("Finishing queued captures. Review and save will open when processing completes.")
+      : items.length
+        ? stateMessage(`${totalQuantity} scanned across ${items.length} unique item${items.length === 1 ? "" : "s"}. Keep scanning, then Stop to review and save.`)
+        : stateMessage("Scanning. Hover the next item and wait a few seconds.");
     outputs.inventoryImport.innerHTML = `${ocrWarning}${liveMessage}${scanProgress}${diagnostics}`;
     return;
   }
@@ -3123,7 +3124,7 @@ function renderInventoryImportItems(payload, options = {}) {
   }
   outputs.inventoryImport.innerHTML = `${ocrWarning}<div class="import-review">
     <div class="import-review-heading">
-      <h3>Scanned Items</h3>
+      <h3>Scanned Items (${items.length})</h3>
       <button type="button" data-inventory-save-all>Save All</button>
     </div>
     <div class="import-review-list" tabindex="0" aria-label="Scanned items to review">
@@ -3155,14 +3156,15 @@ function addInventoryScannerHistory(payload, countedItems = payload.items || [],
   const items = countedItems;
   if ((payload.items || []).length && !items.length) return;
   if (items.length) {
-    inventoryScannerPendingReview = null;
     items.forEach((item) => {
+      const itemKey = inventoryImportKey(item);
       const existingIndex = inventoryScannerHistory.findIndex((entry) =>
-        entry.status === "accepted" && normalizeInventoryMergeKey(entry.text) === normalizeInventoryMergeKey(item.name)
+        entry.status === "accepted" && entry.itemKey === itemKey
       );
       const entry = {
         timestamp,
         status: "accepted",
+        itemKey,
         text: item.name,
         detail: [
           Number(item.quantity || 1) > 1 ? `Quantity ${Number(item.quantity)}` : "",
@@ -3180,7 +3182,7 @@ function addInventoryScannerHistory(payload, countedItems = payload.items || [],
     const candidates = payload.diagnostics?.candidates || [];
     const best = candidates.find((candidate) => candidate.matches?.length) || candidates[0];
     const suggested = best?.matches?.[0];
-    const reviewText = best?.text || firstInventoryOcrLine(payload.ocr_text) || "";
+    const reviewText = best?.text || (payload.diagnostics ? "" : firstInventoryOcrLine(payload.ocr_text));
     if (!reviewText) return;
     const reviewEntry = {
       timestamp,
@@ -3195,60 +3197,19 @@ function addInventoryScannerHistory(payload, countedItems = payload.items || [],
         ? `Suggested: ${suggested.name} (${Math.round(Number(suggested.score || 0) * 100)}%)`
         : "OCR text needs manual correction",
     };
-    const pendingIsSame = inventoryScannerPendingReview
-      && inventoryScannerReviewEntriesMatch(inventoryScannerPendingReview.entry, reviewEntry, true);
-    if (!pendingIsSame) {
-      inventoryScannerPendingReview = { entry: reviewEntry, samples: 1 };
-      return;
-    }
-    inventoryScannerPendingReview.samples += 1;
-    inventoryScannerPendingReview.entry = betterInventoryScannerReview(
-      inventoryScannerPendingReview.entry,
-      reviewEntry,
-    );
-    if (inventoryScannerPendingReview.samples < 2) return;
-    const stableEntry = inventoryScannerPendingReview.entry;
     const existingIndex = inventoryScannerHistory.findIndex((entry) =>
-      entry.status === "review" && inventoryScannerReviewEntriesMatch(entry, stableEntry, false)
+      entry.status === "review" && (
+        (captureToken && entry.captureToken === captureToken)
+        || normalizeInventoryMergeKey(entry.text) === normalizeInventoryMergeKey(reviewText)
+      )
     );
     if (existingIndex >= 0) {
       const existing = inventoryScannerHistory.splice(existingIndex, 1)[0];
-      inventoryScannerHistory.unshift(betterInventoryScannerReview(existing, stableEntry));
+      inventoryScannerHistory.unshift(betterInventoryScannerReview(existing, reviewEntry));
     } else {
-      inventoryScannerHistory.unshift(stableEntry);
+      inventoryScannerHistory.unshift(reviewEntry);
     }
   }
-  inventoryScannerHistory = inventoryScannerHistory.slice(0, 100);
-}
-
-function inventoryScannerReviewEntriesMatch(left, right, allowTextSimilarity = false) {
-  if (left?.captureToken && right?.captureToken && left.captureToken === right.captureToken) return true;
-  const leftSuggestion = normalizeInventoryMergeKey(left?.suggestedName);
-  const rightSuggestion = normalizeInventoryMergeKey(right?.suggestedName);
-  if (leftSuggestion && rightSuggestion && leftSuggestion === rightSuggestion) return true;
-  return allowTextSimilarity && inventoryScannerTextSimilarity(left?.text, right?.text) >= 0.72;
-}
-
-function inventoryScannerTextSimilarity(left, right) {
-  const a = normalizeInventoryMergeKey(left).replaceAll(" ", "");
-  const b = normalizeInventoryMergeKey(right).replaceAll(" ", "");
-  if (!a || !b) return 0;
-  if (a === b) return 1;
-  const distances = Array.from({ length: b.length + 1 }, (_, index) => index);
-  for (let row = 1; row <= a.length; row += 1) {
-    let diagonal = distances[0];
-    distances[0] = row;
-    for (let column = 1; column <= b.length; column += 1) {
-      const above = distances[column];
-      distances[column] = Math.min(
-        distances[column] + 1,
-        distances[column - 1] + 1,
-        diagonal + (a[row - 1] === b[column - 1] ? 0 : 1),
-      );
-      diagonal = above;
-    }
-  }
-  return 1 - (distances[b.length] / Math.max(a.length, b.length));
 }
 
 function betterInventoryScannerReview(left, right) {
@@ -3258,6 +3219,7 @@ function betterInventoryScannerReview(left, right) {
 }
 
 function renderInventoryScanProgress() {
+  const canReview = !inventoryScannerStream && !inventoryScannerStopping;
   const remaining = inventoryScannerQueue.length + inventoryScannerInFlight;
   const drainMode = inventoryScannerStopping || inventoryScannerDrainTotal > 0;
   const completed = drainMode ? inventoryScannerDrainCompleted : inventoryScannerSessionCompleted;
@@ -3275,7 +3237,8 @@ function renderInventoryScanProgress() {
         </div>
         <progress data-scanner-progress-bar max="100" value="${percent}">${percent}%</progress>
         <small data-scanner-progress-counts>${completed} of ${total} captures processed · ${remaining} remaining${inventoryScannerFailedCaptures.length ? ` · ${inventoryScannerFailedCaptures.length} missed` : ""}</small>
-        ${inventoryScannerFailedCaptures.length ? `<button type="button" data-scanner-retry-failed>Retry ${inventoryScannerFailedCaptures.length} missed capture${inventoryScannerFailedCaptures.length === 1 ? "" : "s"}</button>` : ""}
+        ${canReview && inventoryScannerQueueFullCount ? `<small>The capture queue filled during this scan. Check for items you hovered while it was full.</small>` : ""}
+        ${canReview && inventoryScannerFailedCaptures.length ? `<button type="button" data-scanner-retry-failed>Retry ${inventoryScannerFailedCaptures.length} missed capture${inventoryScannerFailedCaptures.length === 1 ? "" : "s"}</button>` : ""}
       </section>`
     : "";
   const timing = inventoryScannerLastTiming
@@ -3292,15 +3255,15 @@ function renderInventoryScanProgress() {
     <div class="scanner-progress-heading">
       <h3>Scanner Results</h3>
       <span>${acceptedCount} found${reviewCount ? ` / ${reviewCount} needs review` : ""}</span>
-      ${reviewCount ? `<button type="button" data-scanner-dismiss-all>Remove all waiting</button>` : ""}
+      ${canReview && reviewCount ? `<button type="button" data-scanner-dismiss-all>Remove all waiting</button>` : ""}
       ${timing}
     </div>
-    <ul>
+    <ul tabindex="0" aria-label="Scanner results">
       ${orderedHistory.map((entry) => `<li class="${entry.status}">
         <span>${escapeHtml(entry.timestamp)}</span>
         <strong>${escapeHtml(entry.text)}</strong>
         <small>${escapeHtml(entry.detail || entry.status)}</small>
-        ${entry.status === "review" ? `<span class="scanner-review-actions">
+        ${canReview && entry.status === "review" ? `<span class="scanner-review-actions">
           <button type="button"
             data-scanner-review-text="${escapeAttribute(entry.text)}"
             data-scanner-review-name="${escapeAttribute(entry.suggestedName || "")}"
@@ -3362,7 +3325,6 @@ document.addEventListener("click", (event) => {
   const dismissAll = event.target.closest("[data-scanner-dismiss-all]");
   if (dismissAll) {
     inventoryScannerHistory = inventoryScannerHistory.filter((entry) => entry.status !== "review");
-    inventoryScannerPendingReview = null;
     renderInventoryImportItems(
       { items: inventoryImportItems },
       { scannerMode: true, recordHistory: false, liveScan: Boolean(inventoryScannerStream) },
@@ -3382,14 +3344,13 @@ document.addEventListener("click", (event) => {
     return;
   }
   const button = event.target.closest("[data-scanner-review-text]");
-  if (!button) return;
-  stopInventoryScanner(false);
+  if (!button || inventoryScannerStream || inventoryScannerStopping) return;
   const ocrText = button.dataset.scannerReviewText || "Unidentified item";
   const item = {
     name: ocrText,
-    category: document.querySelector("#inventoryImportCategory")?.value || null,
-    item_type: null,
-    item_size: null,
+    category: document.querySelector("#inventoryImportCategory")?.value || button.dataset.scannerReviewCategory || null,
+    item_type: document.querySelector("#inventoryImportType")?.value || button.dataset.scannerReviewType || null,
+    item_size: button.dataset.scannerReviewSize || null,
     location: document.querySelector("#inventoryImportLocation")?.value.trim() || "Unknown location",
     quantity: 1,
     quality: null,
@@ -3514,7 +3475,6 @@ async function startInventoryScanner() {
   stopInventoryScanner(false);
   inventoryImportItems = [];
   inventoryScannerHistory = [];
-  inventoryScannerPendingReview = null;
   inventoryScannerStatus = "Scanner ready.";
   inventoryScannerInFlight = 0;
   inventoryScannerPendingHashes.clear();
@@ -3644,9 +3604,11 @@ async function scanInventoryHover() {
     drawInventoryScannerOverlay();
   }
   const captureStartedAt = performance.now();
+  const generation = inventoryScannerGeneration;
   inventoryScannerCaptureBusy = true;
   try {
     const capture = await captureInventoryScannerCrop();
+    if (!inventoryScannerStream || generation !== inventoryScannerGeneration) return;
     const captureMs = Math.round(performance.now() - captureStartedAt);
     const contextToken = capture.tileToken || capture.contextHash;
     const captureToken = `${capture.hash}:${contextToken}`;
@@ -3827,6 +3789,7 @@ async function processInventoryScannerCapture(capture) {
       scannerMode: true,
       liveScan: true,
       captureToken: capture.tileToken || capture.contextHash,
+      historyToken: capture.captureToken,
     });
   }
 }

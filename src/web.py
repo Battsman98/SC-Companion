@@ -78,6 +78,28 @@ from src.web_auth import (
 ROOT_DIR = Path(__file__).resolve().parents[1]
 WEB_DIR = ROOT_DIR / "web"
 P4K_INVENTORY_CATALOG = P4KInventoryCatalog(ROOT_DIR / "data" / "p4k_inventory_snapshot.json")
+P4K_COMPONENT_ITEM_TYPES = {
+    "Bomb": "Ordnance",
+    "BombLauncher": "Ordnance",
+    "Cooler": "Coolers",
+    "EMP": "EMP",
+    "GroundVehicleMissileLauncher": "Missile Racks",
+    "JumpDrive": "Jump Modules",
+    "MiningModifier": "Mining",
+    "Missile": "Ordnance",
+    "MissileLauncher": "Missile Racks",
+    "Paints": "Liveries",
+    "PowerPlant": "Power Plants",
+    "QuantumDrive": "Quantum Drives",
+    "Radar": "Radar",
+    "Shield": "Shields",
+    "Turret": "Turrets",
+    "TurretBase": "Turrets",
+    "UtilityTurret": "Turrets",
+    "WeaponDefensive": "CM Launchers",
+    "WeaponGun": "Weapons",
+    "WeaponMining": "Mining",
+}
 COMMANDS_PATH = ROOT_DIR / "docs" / "commands.md"
 SHIP_LOANERS = {
     "600i explorer": ["Cyclone"],
@@ -3712,20 +3734,51 @@ async def my_inventory(
     category: str | None = None,
     query: str | None = None,
     sort_by: str = "name",
+    item_type: str | None = None,
     user=Depends(require_user),
 ) -> list[dict[str, Any]]:
-    return await state().cache.user_inventory_items(
-        user.id,
+    return await _web_inventory_items(user.id, location, category, query, sort_by, item_type)
+
+
+async def _web_inventory_items(
+    user_id: int,
+    location: str | None,
+    category: str | None,
+    query: str | None,
+    sort_by: str,
+    item_type: str | None,
+) -> list[dict[str, Any]]:
+    selected_type = (item_type or "").strip()
+    catalog_type_filter = selected_type.casefold() in {"attachments", "core"}
+    items = await state().cache.user_inventory_items(
+        user_id,
         location.strip() if location else None,
         category.strip() if category else None,
         query.strip() if query else None,
         sort_by,
+        item_type=None if catalog_type_filter else selected_type or None,
     )
+    for item in items:
+        if not str(item.get("item_type") or "").strip() and item.get("category"):
+            catalog_type = _inventory_type_from_catalog(item["name"], item["category"])
+            if catalog_type:
+                item["item_type"] = catalog_type
+    if catalog_type_filter:
+        return [item for item in items if _normalize_text(item.get("item_type")) == selected_type.casefold()]
+    return items
 
 
 @app.get("/api/me/inventory/facets")
 async def my_inventory_facets(user=Depends(require_user)) -> dict[str, list[str]]:
-    return await state().cache.user_inventory_facets(user.id)
+    facets = await state().cache.user_inventory_facets(user.id)
+    categories = {_normalize_text(value) for value in facets["categories"]}
+    item_types = {_normalize_text(value) for value in facets["item_types"]}
+    if "attachments" not in item_types and categories & {"weapons", "personal weapons"}:
+        facets["item_types"].append("Attachments")
+    if "core" not in item_types and "armor" in categories:
+        facets["item_types"].append("Core")
+    facets["item_types"].sort(key=str.casefold)
+    return facets
 
 
 @app.get("/api/me/inventory/catalog")
@@ -3735,7 +3788,7 @@ async def inventory_catalog_suggestions(
     limit: int = Query(default=12, ge=1, le=25),
     user=Depends(require_user),
 ) -> list[dict[str, Any]]:
-    """Autocomplete manual entry from the local Wiki and Data.p4k indexes."""
+    """Autocomplete manual entry from the bundled Data.p4k catalog."""
     del user
     clean_query = " ".join(query.split())
     clean_category = " ".join(category.split())
@@ -3743,49 +3796,55 @@ async def inventory_catalog_suggestions(
         raise HTTPException(status_code=422, detail="Select a category before searching the game catalog.")
     if len(clean_query) < 2:
         return []
-    # Manual autocomplete must remain instant even while the Wiki catalog is
-    # syncing or unavailable. Data.p4k is bundled and queried entirely in
-    # memory, so typing never depends on a remote request.
-    p4k_results = P4K_INVENTORY_CATALOG.lookup(clean_query, limit * 2)
-    merged: dict[str, Any] = {}
-    for result in p4k_results:
-        key = _normalize_text(getattr(result, "name", ""))
-        if key and key not in merged:
-            merged[key] = result
     query_norm = _normalize_text(clean_query)
+    clean_category = clean_category.casefold()
+    query_words = re.findall(r"[a-z0-9]+", query_norm)
 
-    def rank(result: Any) -> tuple[float, float, float, str]:
-        name = str(getattr(result, "name", ""))
+    candidates: list[tuple[ItemLocatorResult, str, str | None]] = []
+    for result, source_type in P4K_INVENTORY_CATALOG.search_display_names(clean_query):
+        if query_norm not in _normalize_text(result.name):
+            continue
+        component_type = P4K_COMPONENT_ITEM_TYPES.get(source_type)
+        catalog_type = P4K_INVENTORY_CATALOG.inventory_type(result.name)
+        if catalog_type:
+            result_category, item_type = catalog_type
+        else:
+            result_category = "Components" if component_type else _inventory_manual_catalog_category(result)
+            item_type = component_type or _inventory_catalog_item_type(result.name, result_category) or result.section
+        if not result_category or result_category.casefold() != clean_category:
+            continue
+        candidates.append((result, result_category, item_type))
+
+    def rank(candidate: tuple[ItemLocatorResult, str, str | None]) -> tuple[bool, bool, float, bool, int, str]:
+        result, result_category, item_type = candidate
+        name = result.name
         name_norm = _normalize_text(name)
-        prefix = 1.0 if name_norm.startswith(query_norm) else 0.0
-        query_words = re.findall(r"[a-z0-9]+", query_norm)
         name_words = re.findall(r"[a-z0-9]+", name_norm)
         token_coverage = sum(
-            1 for word in query_words if any(candidate.startswith(word) for candidate in name_words)
+            1 for word in query_words if any(name_word.startswith(word) for name_word in name_words)
         ) / max(len(query_words), 1)
-        aliases = (name, *getattr(result, "catalog_aliases", ()))
-        score = max(_inventory_match_confidence(clean_query, alias) for alias in aliases)
-        return (-token_coverage, -prefix, -score, name.casefold())
+        return (
+            result_category == "Components" and item_type == "Liveries",
+            name_norm != query_norm,
+            -token_coverage,
+            not name_norm.startswith(query_norm),
+            len(name_norm),
+            name.casefold(),
+        )
 
     suggestions: list[dict[str, Any]] = []
-    for result in sorted(merged.values(), key=rank):
-        # Manual typing should narrow predictably by the visible item name;
-        # OCR-oriented fuzzy aliases are useful to the scanner but make an
-        # autocomplete query such as "bliz" return unrelated names.
-        if query_norm not in _normalize_text(getattr(result, "name", "")):
+    seen: set[str] = set()
+    for result, result_category, item_type in sorted(candidates, key=rank):
+        name_norm = _normalize_text(result.name)
+        if name_norm in seen:
             continue
-        result_category = _inventory_manual_catalog_category(result)
-        if not result_category or result_category.casefold() != clean_category.casefold():
-            continue
+        seen.add(name_norm)
         suggestions.append({
             "name": result.name,
             "category": result_category,
-            "item_type": (
-                _inventory_catalog_item_type(result.name, result_category)
-                or getattr(result, "section", None)
-            ),
-            "item_size": getattr(result, "size", None),
-            "source_name": getattr(result, "source_name", None),
+            "item_type": item_type,
+            "item_size": result.size,
+            "source_name": result.source_name,
         })
         if len(suggestions) >= limit:
             break
@@ -4161,17 +4220,19 @@ async def export_my_inventory(
     sort_by: str = "location",
     selling: bool = False,
     filename: str = Query(default="station-inventory.xlsx", max_length=80),
+    item_type: str | None = None,
     user=Depends(require_user),
 ) -> Response:
     from openpyxl import Workbook
     from openpyxl.styles import Font
 
-    items = await state().cache.user_inventory_items(
+    items = await _web_inventory_items(
         user.id,
-        location.strip() if location else None,
+        location,
         None,
-        query.strip() if query else None,
+        query,
         sort_by,
+        item_type,
     )
     selected_categories = {value.strip().casefold() for value in category if value.strip()}
     if selected_categories:
@@ -4922,8 +4983,7 @@ async def _match_inventory_scanner_text(
                     # has additional labels such as Cargo and Usable.
                     "category": category or result.category or item.get("category"),
                     "item_type": (
-                        result.section
-                        or _inventory_catalog_item_type(result.name, result.category or item.get("category"))
+                        _inventory_scanner_item_type(result, category or item.get("category"))
                         or item.get("item_type")
                     ),
                     "item_size": result.size or item.get("item_size"),
@@ -4936,7 +4996,29 @@ async def _match_inventory_scanner_text(
             item["notes"] = _inventory_scanner_notes(item.get("notes"), confidence, candidate)
             matches[result.name] = item
 
-    return sorted(matches.values(), key=lambda item: (-float(item["confidence"]), item["name"].lower()))[:5]
+    return sorted(matches.values(), key=lambda item: (-float(item["confidence"]), item["name"].lower()))
+
+
+def _inventory_scanner_item_type(result: ItemLocatorResult, category: str | None) -> str | None:
+    catalog_type = _inventory_type_from_catalog(result.name, category)
+    if catalog_type:
+        return catalog_type
+    if _normalize_text(category) in {"", "armor"} and _normalize_text(result.section) in {
+        "torso", "torso armor", "core armor", "char_armor_torso",
+    }:
+        return "Core"
+    return result.section or _inventory_catalog_item_type(result.name, result.category or category)
+
+
+def _inventory_type_from_catalog(name: str, category: str | None) -> str | None:
+    catalog_type = P4K_INVENTORY_CATALOG.inventory_type(name)
+    if not catalog_type:
+        return None
+    catalog_category, item_type = catalog_type
+    selected_category = _normalize_text(category)
+    if selected_category == "personal weapons":
+        selected_category = "weapons"
+    return item_type if not selected_category or selected_category == catalog_category.casefold() else None
 
 
 def _inventory_catalog_item_type(name: str, category: str | None) -> str | None:
@@ -4944,7 +5026,7 @@ def _inventory_catalog_item_type(name: str, category: str | None) -> str | None:
     word_groups = {
         "Armor": (
             ("Helmet", ("helmet",)),
-            ("Torso Armor", ("torso", "chest", "core armor")),
+            ("Core", ("torso", "chest", "core armor")),
             ("Arm Armor", ("arm armor", "arms")),
             ("Leg Armor", ("leg armor", "legs")),
             ("Backpack", ("backpack",)),
@@ -5042,16 +5124,14 @@ def _inventory_scanner_accepted_matches(
     # slightly below the live threshold. This recovers screen-share OCR damage
     # without weakening short or ambiguous names.
     if candidate:
-        candidate_words = _normalize_text(_normalize_inventory_tooltip_name(candidate)).split()
-        # Stronghold is an armor variant, not an item family. Never collapse a
-        # full armor title to the generic suffix or to a base item that drops
-        # the visible Stronghold variant.
-        if "stronghold" in candidate_words and len(candidate_words) > 1:
+        candidate_words = re.findall(r"[a-z0-9]+", _normalize_text(_normalize_inventory_tooltip_name(candidate)))
+        variants = {"stronghold", "scorched"}.intersection(candidate_words)
+        if variants and len(candidate_words) > 1:
             scored_matches = [
                 (result, confidence)
                 for result, confidence in scored_matches
-                if "stronghold" in _normalize_text(result.name).split()
-                and _normalize_text(result.name) != "stronghold"
+                if len(result_words := re.findall(r"[a-z0-9]+", _normalize_text(result.name))) > 1
+                and variants.issubset(result_words)
             ]
     ranked = sorted(scored_matches, key=lambda item: (-item[1], -len(item[0].name), item[0].name.lower()))
     adaptive_floor = min_score
@@ -5154,7 +5234,7 @@ async def _inventory_scanner_diagnostics(
                 {
                     "name": result.name,
                     "category": result.category,
-                    "item_type": result.section,
+                    "item_type": _inventory_scanner_item_type(result, result.category),
                     "size": result.size,
                     "source_name": result.source_name,
                     "source_url": result.source_url,
@@ -5221,6 +5301,7 @@ async def _inventory_scanner_lookups(
                     for result, score in matches
                     if selected_type in {
                         _normalize_text(getattr(result, "section", "") or ""),
+                        _normalize_text(_inventory_scanner_item_type(result, category)),
                         _normalize_text(
                             _inventory_catalog_item_type(
                                 getattr(result, "name", ""),
@@ -5995,6 +6076,8 @@ def _normalize_inventory_tooltip_name(value: str) -> str:
         r"\bparalax\b": "Parallax",
         r"\bsorguine\b": "Sanguine",
         r"\bsarguine\b": "Sanguine",
+        r"\b0t([48])[- ]*rf\b": r"OT\1-RF",
+        r"\bscorchecl\b": "Scorched",
         r"\bcompensatora\b": "Compensator",
         # RapidOCR commonly reads the narrow trailing numeral 1 as a lowercase
         # L. Restrict this to numbered Sion attachments so ordinary words

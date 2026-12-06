@@ -36,8 +36,9 @@ def test_inventory_export_filters_categories_blanks_notes_and_adds_sell_prices(m
     ]
 
     class Cache:
-        async def user_inventory_items(self, *_args):
-            return items
+        async def user_inventory_items(self, *_args, item_type=None):
+            assert item_type == "Primary"
+            return [item for item in items if item["item_type"] == item_type]
 
     class Sources:
         async def inventory_sell_price_comparison(self, names):
@@ -53,6 +54,7 @@ def test_inventory_export_filters_categories_blanks_notes_and_adds_sell_prices(m
             sort_by="location",
             selling=True,
             filename="My Everus / Weapons.xlsx",
+            item_type=" Primary ",
             user=SimpleNamespace(id=7),
         )
     )

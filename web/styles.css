@@ -3047,7 +3047,7 @@ body.hangar-modal-open {
 
 .inventory-filters {
   display: grid;
-  grid-template-columns: minmax(180px, 1fr) repeat(3, minmax(150px, 220px)) auto;
+  grid-template-columns: minmax(180px, 1fr) repeat(4, minmax(150px, 220px)) auto;
   gap: 10px;
   margin-bottom: 14px;
 }
@@ -4084,7 +4084,7 @@ body.hangar-modal-open {
 
 @media (min-width: 761px) and (max-width: 1200px) {
   .inventory-filters {
-    grid-template-columns: minmax(180px, 4fr) minmax(145px, 3fr) minmax(120px, 2fr) minmax(120px, 2fr) minmax(68px, 1fr);
+    grid-template-columns: minmax(140px, 4fr) minmax(130px, 3fr) repeat(3, minmax(94px, 2fr)) minmax(62px, 1fr);
     gap: 6px;
     margin-bottom: 10px;
   }

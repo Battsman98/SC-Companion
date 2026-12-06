@@ -436,6 +436,9 @@
           <select name="category" id="inventoryCategoryFilter">
             <option value="">Any category</option>
           </select>
+          <select name="item_type" id="inventoryTypeFilter" aria-label="Item type">
+            <option value="">Any item type</option>
+          </select>
           <select name="sort_by">
             <option value="name">Sort by name</option>
             <option value="location">Sort by station/location</option>
@@ -632,9 +635,9 @@
 
           <section id="guide-inventory" class="guide-section" hidden>
             <h3>Inventory</h3>
-            <p><strong>Station Inventory</strong> lists saved items. Search names and notes, filter by location or category, and sort the table. Export Excel lets you choose categories and can add current average UEX selling prices. “Clear Station” removes the selected location; “Clear All” removes every saved entry. Both ask for confirmation.</p>
+            <p><strong>Station Inventory</strong> lists saved items. Search names and notes, filter by location, category, or item type, and sort the table. Export Excel lets you choose categories and can add current average UEX selling prices. "Clear Station" removes the selected location; "Clear All" removes every saved entry. Both ask for confirmation.</p>
             <p><strong>Add Inventory Item</strong> records an item manually with its category, type, size, location, quantity, quality, SCU volume, and notes. Item name, location, and quantity are required.</p>
-            <p><strong>Inventory Import</strong> reads item titles from a shared Star Citizen window. Enter the destination, choose the matching in-game category, and share the game window to begin scanning automatically. The first readable title calibrates in about 5–6 seconds; after warm-up, title recognition typically processes in about 0.1–0.2 seconds plus network time. Hover each item for about 1 second, then stop and review matches before importing. Advanced settings adjust scan timing, match strictness, guide position, ignored words, and manual OCR troubleshooting.</p>
+            <p><strong>Inventory Import</strong> reads item titles from a shared Star Citizen window. Enter the destination, choose the matching in-game category, and share the game window to begin scanning automatically. The first readable title calibrates in about 5-6 seconds; after warm-up, title recognition typically processes in about 0.1-0.2 seconds plus network time. Hover each item for about 1 second, then stop and wait for queued captures to finish. Check Scanned Items and review uncertain reads in Scanner Results before saving. Advanced settings adjust scan timing, match strictness, guide position, ignored words, and manual OCR troubleshooting.</p>
           </section>
 
           <section id="guide-timers" class="guide-section" hidden>

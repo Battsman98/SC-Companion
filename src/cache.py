@@ -7,6 +7,7 @@ from typing import Any
 from uuid import uuid4
 
 from src.postgres_compat import PostgresConnection
+from src.sources.p4k_inventory import WEAPON_ATTACHMENT_SUBTYPES
 from src.reputation import canonical_reputation_giver, canonical_reputation_level
 
 
@@ -19,6 +20,18 @@ PUBLIC_DISCORD_SETUP_CHANNEL = "sc_companion_guild_setup"
 SCANNER_DIAGNOSTIC_RETENTION_SECONDS = 6 * 60 * 60
 WEBSITE_VISIT_RETENTION_DAYS = 90
 WEBSITE_LANGUAGE_RETENTION_DAYS = 180
+
+# Earlier scanner imports stored the catalog subtype for weapon attachments.
+_WEAPON_ATTACHMENT_SUBTYPE_SQL = ", ".join(f"'{subtype}'" for subtype in WEAPON_ATTACHMENT_SUBTYPES)
+_INVENTORY_ITEM_TYPE_SQL = f"""
+    CASE WHEN LOWER(TRIM(category)) IN ('weapons', 'personal weapons')
+        AND LOWER(TRIM(item_type)) IN ({_WEAPON_ATTACHMENT_SUBTYPE_SQL})
+        THEN 'Attachments'
+        WHEN LOWER(TRIM(category)) = 'armor'
+        AND LOWER(TRIM(item_type)) IN ('torso', 'torso armor', 'core armor', 'char_armor_torso')
+        THEN 'Core'
+        ELSE item_type END
+"""
 
 
 def normalize_audit_action_type(value: object) -> str | None:
@@ -1820,7 +1833,10 @@ class SQLiteCache:
             clauses.append("LOWER(TRIM(category)) = LOWER(TRIM(?))")
             values.append(category)
         if item_type:
-            clauses.append("LOWER(TRIM(item_type)) = LOWER(TRIM(?))")
+            item_type_column = (
+                _INVENTORY_ITEM_TYPE_SQL if item_type.strip().lower() in {"attachments", "core"} else "item_type"
+            )
+            clauses.append(f"LOWER(TRIM({item_type_column})) = LOWER(TRIM(?))")
             values.append(item_type)
         if item_size:
             clauses.append("LOWER(TRIM(item_size)) = LOWER(TRIM(?))")
@@ -1843,7 +1859,8 @@ class SQLiteCache:
 
         rows = self._connection.execute(
             f"""
-            SELECT id, item_name, category, location, quantity, quality, item_type, item_size, volume_scu, notes, updated_at
+            SELECT id, item_name, category, location, quantity, quality,
+                   {_INVENTORY_ITEM_TYPE_SQL} AS display_item_type, item_size, volume_scu, notes, updated_at
             FROM user_inventory_items
             WHERE {" AND ".join(clauses)}
             ORDER BY {order_by}
@@ -2023,12 +2040,13 @@ class SQLiteCache:
 
     async def user_inventory_facets(self, user_id: int) -> dict[str, list[str]]:
         def values_for(column: str) -> list[str]:
+            value = _INVENTORY_ITEM_TYPE_SQL if column == "item_type" else column
             rows = self._connection.execute(
                 f"""
-                SELECT DISTINCT {column}
+                SELECT DISTINCT {value} AS facet
                 FROM user_inventory_items
                 WHERE user_id = ? AND {column} IS NOT NULL AND TRIM({column}) != ''
-                ORDER BY {column} COLLATE NOCASE
+                ORDER BY facet COLLATE NOCASE
                 """,
                 (user_id,),
             ).fetchall()

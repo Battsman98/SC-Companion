@@ -3,9 +3,13 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter, defaultdict
+from collections.abc import Iterator
 from pathlib import Path
 
 from src.sources.base import ItemLocatorResult
+
+
+WEAPON_ATTACHMENT_SUBTYPES = ("barrel", "bottomattachment", "ironsight")
 
 
 class P4KInventoryCatalog:
@@ -15,6 +19,8 @@ class P4KInventoryCatalog:
         self.path = path
         self.version = "Unknown"
         self._items: dict[str, ItemLocatorResult] = {}
+        self._display_names: dict[str, tuple[str, str]] = {}
+        self._inventory_types: dict[str, tuple[str, str]] = {}
         self._aliases: dict[str, tuple[str, ...]] = {}
         self._exact: dict[str, set[str]] = defaultdict(set)
         self._trigrams: dict[str, set[str]] = defaultdict(set)
@@ -57,6 +63,11 @@ class P4KInventoryCatalog:
                 catalog_aliases=aliases,
             )
             self._items[name] = result
+            self._display_names[name] = (self._normalize(name), item_type)
+            if item_type == "WeaponAttachment" and section.casefold() in WEAPON_ATTACHMENT_SUBTYPES:
+                self._inventory_types[name.casefold()] = ("Weapons", "Attachments")
+            elif item_type == "Char_Armor_Torso":
+                self._inventory_types[name.casefold()] = ("Armor", "Core")
             values = (name, *aliases)
             self._aliases[name] = values
             for value in values:
@@ -66,6 +77,18 @@ class P4KInventoryCatalog:
                 self._exact[normalized].add(name)
                 for gram in self._grams(normalized):
                     self._trigrams[gram].add(name)
+
+    def search_display_names(self, query: str) -> Iterator[tuple[ItemLocatorResult, str]]:
+        """Yield visible-name matches with their original Data.p4k type."""
+        normalized = self._normalize(query)
+        if not normalized:
+            return
+        for name, (display_name, item_type) in self._display_names.items():
+            if normalized in display_name:
+                yield self._items[name], item_type
+
+    def inventory_type(self, name: str) -> tuple[str, str] | None:
+        return self._inventory_types.get(name.strip().casefold())
 
     def lookup(self, query: str, limit: int = 10) -> list[ItemLocatorResult]:
         normalized = self._normalize(query)
