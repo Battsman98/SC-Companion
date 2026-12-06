@@ -94,15 +94,21 @@ def test_inventory_export_filters_categories_blanks_notes_and_adds_sell_prices(m
 
     cart = workbook["Cart"]
     assert cart["A2"].value == "Buyer name" and cart["B2"].value is None
-    assert cart["D2"].hyperlink.location == "'Station Inventory'!A1"
+    assert "TRIM(B2)" in cart["A1"].value and '"Buyer Cart"' in cart["A1"].value
+    assert cart["F2"].hyperlink.location == "'Station Inventory'!A1"
+    assert [cell.value for cell in cart[5][:6]] == [
+        "Item", "Category", "Item Type", "Quantity", "My price", "Subtotal (aUEC)",
+    ]
+    assert cart.auto_filter.ref == "A5:F35"
     assert cart["H2"].value == "FS-9 LMG"
-    assert "'Station Inventory'!J4" in cart["I2"].value
+    assert "'Station Inventory'!$B$4:$B$4" in cart["B6"].value
+    assert "'Station Inventory'!$C$4:$C$4" in cart["C6"].value
+    assert "'Station Inventory'!$J$4:$J$4" in cart["E6"].value
     picker, quantity = cart.data_validations.dataValidation
     assert picker.type == "list" and str(picker.sqref) == "A6:A35" and picker.formula1 == "$H$2:$H$2"
-    assert quantity.operator == "greaterThan" and str(quantity.sqref) == "B6:B35"
-    assert "INDEX(" in cart["C6"].value
-    assert "ROUND(B6*C6,2)" in cart["D6"].value
-    assert "SUM(D6:D35)" in cart["D4"].value
+    assert quantity.operator == "greaterThan" and str(quantity.sqref) == "D6:D35"
+    assert "ROW()" in cart["F6"].value
+    assert "SUM(F6:F35)" in cart["F4"].value
 
 
 def test_inventory_export_backfills_blank_types_before_filtering(tmp_path, monkeypatch) -> None:
