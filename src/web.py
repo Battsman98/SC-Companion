@@ -48,7 +48,7 @@ from src.guild_config import BOT_MODULES, default_module_settings, normalize_mod
 from src.security import SlidingWindowLimiter, install_secret_redaction
 from src.sources.base import ItemLocatorResult
 from src.sources.citizen_updates import CitizenUpdatesSource
-from src.sources.p4k_inventory import P4KInventoryCatalog
+from src.sources.p4k_inventory import CATALOG_INVENTORY_ITEM_TYPES, P4KInventoryCatalog
 from src.sources.registry import SourceRegistry, build_default_registry
 from src.sources.warbonds import WarbondTrackerSource
 from src.timers import (
@@ -78,28 +78,6 @@ from src.web_auth import (
 ROOT_DIR = Path(__file__).resolve().parents[1]
 WEB_DIR = ROOT_DIR / "web"
 P4K_INVENTORY_CATALOG = P4KInventoryCatalog(ROOT_DIR / "data" / "p4k_inventory_snapshot.json")
-P4K_COMPONENT_ITEM_TYPES = {
-    "Bomb": "Ordnance",
-    "BombLauncher": "Ordnance",
-    "Cooler": "Coolers",
-    "EMP": "EMP",
-    "GroundVehicleMissileLauncher": "Missile Racks",
-    "JumpDrive": "Jump Modules",
-    "MiningModifier": "Mining",
-    "Missile": "Ordnance",
-    "MissileLauncher": "Missile Racks",
-    "Paints": "Liveries",
-    "PowerPlant": "Power Plants",
-    "QuantumDrive": "Quantum Drives",
-    "Radar": "Radar",
-    "Shield": "Shields",
-    "Turret": "Turrets",
-    "TurretBase": "Turrets",
-    "UtilityTurret": "Turrets",
-    "WeaponDefensive": "CM Launchers",
-    "WeaponGun": "Weapons",
-    "WeaponMining": "Mining",
-}
 COMMANDS_PATH = ROOT_DIR / "docs" / "commands.md"
 SHIP_LOANERS = {
     "600i explorer": ["Cyclone"],
@@ -3749,7 +3727,7 @@ async def _web_inventory_items(
     item_type: str | None,
 ) -> list[dict[str, Any]]:
     selected_type = (item_type or "").strip()
-    catalog_type_filter = selected_type.casefold() in {"attachments", "core"}
+    catalog_type_filter = selected_type.casefold() in CATALOG_INVENTORY_ITEM_TYPES
     items = await state().cache.user_inventory_items(
         user_id,
         location.strip() if location else None,
@@ -3801,16 +3779,15 @@ async def inventory_catalog_suggestions(
     query_words = re.findall(r"[a-z0-9]+", query_norm)
 
     candidates: list[tuple[ItemLocatorResult, str, str | None]] = []
-    for result, source_type in P4K_INVENTORY_CATALOG.search_display_names(clean_query):
+    for result in P4K_INVENTORY_CATALOG.search_display_names(clean_query):
         if query_norm not in _normalize_text(result.name):
             continue
-        component_type = P4K_COMPONENT_ITEM_TYPES.get(source_type)
         catalog_type = P4K_INVENTORY_CATALOG.inventory_type(result.name)
         if catalog_type:
             result_category, item_type = catalog_type
         else:
-            result_category = "Components" if component_type else _inventory_manual_catalog_category(result)
-            item_type = component_type or _inventory_catalog_item_type(result.name, result_category) or result.section
+            result_category = _inventory_manual_catalog_category(result)
+            item_type = _inventory_catalog_item_type(result.name, result_category) or result.section
         if not result_category or result_category.casefold() != clean_category:
             continue
         candidates.append((result, result_category, item_type))

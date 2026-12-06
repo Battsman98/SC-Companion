@@ -2043,9 +2043,7 @@ function inventoryTypesByCategory(items, allTypes) {
 
 function syncInventoryTypeFilter() {
   const selected = normalizeInventoryMergeKey(document.querySelector("#inventoryCategoryFilter")?.value);
-  const taxonomyKey = selected === "personal weapons" ? "weapons" : selected;
-  const category = inventoryCategories.find((name) => normalizeInventoryMergeKey(name) === taxonomyKey);
-  const knownTypes = category ? inventoryCategoryTypes[category] : [];
+  const knownTypes = inventoryTypesForCategory(selected);
   const savedTypes = inventoryTypeFilters.get(selected) || [];
   const types = new Map();
   for (const type of [...savedTypes, ...knownTypes]) types.set(type.toLowerCase(), type);
@@ -2053,6 +2051,13 @@ function syncInventoryTypeFilter() {
     document.querySelector("#inventoryTypeFilter"),
     [...types.values()].sort((a, b) => a.localeCompare(b)),
   );
+}
+
+function inventoryTypesForCategory(category) {
+  const normalized = normalizeInventoryMergeKey(category);
+  const taxonomyKey = normalized === "personal weapons" ? "weapons" : normalized;
+  const name = inventoryCategories.find((value) => normalizeInventoryMergeKey(value) === taxonomyKey);
+  return name ? inventoryCategoryTypes[name] : [];
 }
 
 function syncSelectOptions(select, values) {
@@ -2085,7 +2090,7 @@ function inventoryCategorySelect(attribute, value, placeholder = "Category") {
 }
 
 function inventoryTypeSelect(attribute, category, value, placeholder = "Item type") {
-  return `<select ${attribute} data-inventory-type-select data-category="${escapeAttribute(category || "")}">
+  return `<select ${attribute} data-inventory-type-select data-category="${escapeAttribute(category || "")}" data-placeholder="${escapeAttribute(placeholder)}">
     ${inventoryTypeOptions(category, value, placeholder)}
   </select>`;
 }
@@ -2102,7 +2107,7 @@ function syncInventoryTypeSelectForCategory(categorySelect) {
   const typeSelect = container.querySelector("[data-inventory-type-select]");
   if (!typeSelect) return;
   const current = typeSelect.value;
-  const allowed = inventoryCategoryTypes[category] || [];
+  const allowed = inventoryTypesForCategory(category);
   const validCurrent = current && (allowed.includes(current) || !allowed.length) ? current : "";
   typeSelect.innerHTML = inventoryTypeOptions(category, validCurrent, typeSelect.dataset.placeholder || "Item type");
   typeSelect.value = validCurrent;
@@ -2779,7 +2784,7 @@ function inventoryCategoryOptions(selectedValue = "", placeholder = "Category") 
 }
 
 function inventoryTypeOptions(category, selectedValue = "", placeholder = "Item type") {
-  const baseValues = inventoryCategoryTypes[category] || [];
+  const baseValues = inventoryTypesForCategory(category);
   const values = selectedValue && !baseValues.includes(selectedValue)
     ? [selectedValue, ...baseValues]
     : baseValues;
@@ -2801,6 +2806,10 @@ function renderInventoryItem(item) {
       <span>Category</span>
       ${inventoryCategorySelect(`data-inventory-category="${escapeAttribute(id)}"`, item.category || "")}
       </label>
+      <label class="inventory-type-field">
+      <span>Item Type</span>
+      ${inventoryTypeSelect(`data-inventory-type="${escapeAttribute(id)}"`, item.category || "", item.item_type || "", "No type set")}
+      </label>
       <label class="inventory-location-field">
       <span>Station / location</span>
       <input data-inventory-location="${escapeAttribute(id)}" value="${escapeAttribute(item.location)}">
@@ -2813,10 +2822,6 @@ function renderInventoryItem(item) {
     <details class="inventory-more">
       <summary>Notes</summary>
       <div class="inventory-card-main inventory-card-secondary">
-        <label class="inventory-type-field">
-        <span>Type</span>
-        ${inventoryTypeSelect(`data-inventory-type="${escapeAttribute(id)}"`, item.category || "", item.item_type || "")}
-        </label>
         <label class="inventory-size-field">
         <span>Size</span>
         <input data-inventory-size="${escapeAttribute(id)}" value="${escapeAttribute(item.item_size || "")}">

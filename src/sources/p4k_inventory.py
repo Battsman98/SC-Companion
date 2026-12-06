@@ -10,6 +10,38 @@ from src.sources.base import ItemLocatorResult
 
 
 WEAPON_ATTACHMENT_SUBTYPES = ("barrel", "bottomattachment", "ironsight")
+_INVENTORY_TYPES_BY_SOURCE_CLASS = {
+    "Char_Armor_Arms": ("Armor", "Arm Armor"),
+    "Char_Armor_Backpack": ("Armor", "Backpack"),
+    "Char_Armor_Helmet": ("Armor", "Helmet"),
+    "Char_Armor_Legs": ("Armor", "Leg Armor"),
+    "Char_Armor_Torso": ("Armor", "Core"),
+    "Char_Armor_Undersuit": ("Armor", "Undersuit"),
+    "Bomb": ("Components", "Ordnance"),
+    "BombLauncher": ("Components", "Ordnance"),
+    "Cooler": ("Components", "Coolers"),
+    "EMP": ("Components", "EMP"),
+    "GroundVehicleMissileLauncher": ("Components", "Missile Racks"),
+    "JumpDrive": ("Components", "Jump Modules"),
+    "MiningModifier": ("Components", "Mining"),
+    "Missile": ("Components", "Ordnance"),
+    "MissileLauncher": ("Components", "Missile Racks"),
+    "Paints": ("Components", "Liveries"),
+    "PowerPlant": ("Components", "Power Plants"),
+    "QuantumDrive": ("Components", "Quantum Drives"),
+    "Radar": ("Components", "Radar"),
+    "Shield": ("Components", "Shields"),
+    "Turret": ("Components", "Turrets"),
+    "TurretBase": ("Components", "Turrets"),
+    "UtilityTurret": ("Components", "Turrets"),
+    "WeaponDefensive": ("Components", "CM Launchers"),
+    "WeaponGun": ("Components", "Weapons"),
+    "WeaponMining": ("Components", "Mining"),
+}
+_WEAPON_ATTACHMENT_TYPE = ("Weapons", "Attachments")
+CATALOG_INVENTORY_ITEM_TYPES = frozenset(
+    item_type.casefold() for _, item_type in (*_INVENTORY_TYPES_BY_SOURCE_CLASS.values(), _WEAPON_ATTACHMENT_TYPE)
+)
 
 
 class P4KInventoryCatalog:
@@ -19,7 +51,7 @@ class P4KInventoryCatalog:
         self.path = path
         self.version = "Unknown"
         self._items: dict[str, ItemLocatorResult] = {}
-        self._display_names: dict[str, tuple[str, str]] = {}
+        self._display_names: dict[str, str] = {}
         self._inventory_types: dict[str, tuple[str, str]] = {}
         self._aliases: dict[str, tuple[str, ...]] = {}
         self._exact: dict[str, set[str]] = defaultdict(set)
@@ -63,11 +95,12 @@ class P4KInventoryCatalog:
                 catalog_aliases=aliases,
             )
             self._items[name] = result
-            self._display_names[name] = (self._normalize(name), item_type)
+            self._display_names[name] = self._normalize(name)
+            inventory_type = _INVENTORY_TYPES_BY_SOURCE_CLASS.get(item_type)
             if item_type == "WeaponAttachment" and section.casefold() in WEAPON_ATTACHMENT_SUBTYPES:
-                self._inventory_types[name.casefold()] = ("Weapons", "Attachments")
-            elif item_type == "Char_Armor_Torso":
-                self._inventory_types[name.casefold()] = ("Armor", "Core")
+                inventory_type = _WEAPON_ATTACHMENT_TYPE
+            if inventory_type:
+                self._inventory_types[name.casefold()] = inventory_type
             values = (name, *aliases)
             self._aliases[name] = values
             for value in values:
@@ -78,14 +111,14 @@ class P4KInventoryCatalog:
                 for gram in self._grams(normalized):
                     self._trigrams[gram].add(name)
 
-    def search_display_names(self, query: str) -> Iterator[tuple[ItemLocatorResult, str]]:
-        """Yield visible-name matches with their original Data.p4k type."""
+    def search_display_names(self, query: str) -> Iterator[ItemLocatorResult]:
+        """Yield visible-name matches for manual inventory autocomplete."""
         normalized = self._normalize(query)
         if not normalized:
             return
-        for name, (display_name, item_type) in self._display_names.items():
+        for name, display_name in self._display_names.items():
             if normalized in display_name:
-                yield self._items[name], item_type
+                yield self._items[name]
 
     def inventory_type(self, name: str) -> tuple[str, str] | None:
         return self._inventory_types.get(name.strip().casefold())

@@ -111,6 +111,36 @@ def test_inventory_text_import_returns_more_than_five_matched_titles() -> None:
     assert {item["name"] for item in result["items"]} == set(titles)
 
 
+def test_saved_catalog_items_get_visible_and_filterable_types(tmp_path, monkeypatch) -> None:
+    async def run() -> None:
+        cache = await SQLiteCache.create(str(tmp_path / "inventory.sqlite3"))
+        monkeypatch.setattr(web_module, "state", lambda: SimpleNamespace(cache=cache))
+        user = SimpleNamespace(id=42)
+        expected = [
+            ("Ace Interceptor Racing Flight Suit", "Armor", "Undersuit"),
+            ("ADP-mk4 Arms Red Alert", "Armor", "Arm Armor"),
+            ("Glacier", "Components", "Coolers"),
+        ]
+        for name, category, _item_type in expected:
+            await cache.save_user_inventory_item(user.id, name, category, "New Babbage", 1)
+        await cache.save_user_inventory_item(
+            user.id, "Glacier", "Components", "Everus Harbor", 1, item_type="Spare",
+        )
+
+        shown = await web_module.my_inventory(location="New Babbage", user=user)
+        assert {(item["name"], item["category"], item["item_type"]) for item in shown} == set(expected)
+        for name, category, item_type in expected:
+            matches = await web_module.my_inventory(category=category, item_type=item_type, user=user)
+            assert [item["name"] for item in matches] == [name]
+            suggestions = await web_module.inventory_catalog_suggestions(name, category=category, limit=1, user=user)
+            assert [(item["name"], item["item_type"]) for item in suggestions] == [(name, item_type)]
+        spare = await web_module.my_inventory(location="Everus Harbor", user=user)
+        assert spare[0]["item_type"] == "Spare"
+        await cache.close()
+
+    asyncio.run(run())
+
+
 def test_inventory_scanner_diagnostics_store_metadata_without_images(tmp_path) -> None:
     async def run() -> None:
         cache = await SQLiteCache.create(str(tmp_path / "scanner.sqlite3"))
