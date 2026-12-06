@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from openpyxl import load_workbook
 
 import src.web as web
+from src.cache import SQLiteCache
 
 
 def test_inventory_export_filters_categories_blanks_notes_and_adds_sell_prices(monkeypatch) -> None:
@@ -36,6 +37,9 @@ def test_inventory_export_filters_categories_blanks_notes_and_adds_sell_prices(m
     ]
 
     class Cache:
+        async def backfill_user_inventory_item_types(self, *_args):
+            pass
+
         async def user_inventory_items(self, *_args, item_type=None):
             assert item_type == "Primary"
             return [item for item in items if item["item_type"] == item_type]
@@ -82,3 +86,33 @@ def test_inventory_export_filters_categories_blanks_notes_and_adds_sell_prices(m
     assert sheet.freeze_panes == "A2"
     assert sheet.auto_filter.ref == "A1:M2"
     assert response.headers["content-disposition"] == 'attachment; filename="My Everus - Weapons.xlsx"'
+
+
+def test_inventory_export_backfills_blank_types_before_filtering(tmp_path, monkeypatch) -> None:
+    async def check_export():
+        cache = await SQLiteCache.create(str(tmp_path / "inventory.sqlite3"))
+        monkeypatch.setattr(web, "state", lambda: SimpleNamespace(cache=cache))
+        await cache.save_user_inventory_item(7, "Novian Crossbow", "Weapons", "Orison", 1)
+        await cache.save_user_inventory_item(7, "Palatino Core Stronghold", "Armor", "Orison", 1)
+        await cache.save_user_inventory_item(7, "Arclight Pistol", "Weapons", "Orison", 1, item_type="Special")
+        await cache.save_user_inventory_item(7, "Unrecognized Item", "Weapons", "Orison", 1)
+        await cache.save_user_inventory_item(8, "HMG Vendetta", "Weapons", "Orison", 1)
+
+        response = await web.export_my_inventory(
+            location=None, category=["Weapons"], query=None, sort_by="name",
+            filename="inventory.xlsx", item_type="Primary", user=SimpleNamespace(id=7),
+        )
+        sheet = load_workbook(BytesIO(response.body), read_only=True).active
+        assert [(row[2], row[4]) for row in list(sheet.values)[1:]] == [("Primary", "Novian Crossbow")]
+
+        saved = {item["name"]: item["item_type"] for item in await cache.user_inventory_items(7)}
+        assert saved == {
+            "Arclight Pistol": "Special",
+            "Novian Crossbow": "Primary",
+            "Palatino Core Stronghold": "Core",
+            "Unrecognized Item": None,
+        }
+        assert (await cache.user_inventory_items(8))[0]["item_type"] is None
+        await cache.close()
+
+    asyncio.run(check_export())

@@ -69,7 +69,7 @@ def test_inventory_uses_core_and_finds_saved_rows_without_item_types(tmp_path, m
         await cache.save_user_inventory_item(user.id, "ADP Core", "Armor", "New Babbage", 1)
 
         facets = await web_module.my_inventory_facets(user=user)
-        assert facets["item_types"] == ["Attachments", "Core"]
+        assert facets["item_types"] == ["Attachments", "Core", "Primary"]
 
         await cache.save_user_inventory_item(
             user.id, "Legacy Core", "Armor", "New Babbage", 1, item_type="Torso Armor",

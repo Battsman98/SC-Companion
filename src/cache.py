@@ -1,6 +1,7 @@
 import json
 import sqlite3
 import time
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -1813,6 +1814,34 @@ class SQLiteCache:
             (user_id, ship_name),
         )
         self._connection.commit()
+
+    async def backfill_user_inventory_item_types(
+        self, user_id: int, resolve: Callable[[str, str], str | None]
+    ) -> None:
+        candidates = self._connection.execute(
+            """
+            SELECT id, item_name, category
+            FROM user_inventory_items
+            WHERE user_id = ? AND TRIM(COALESCE(item_type, '')) = ''
+                AND TRIM(COALESCE(category, '')) <> ''
+            """,
+            (user_id,),
+        ).fetchall()
+        updates = [
+            (item_type, user_id, item_id, name, category)
+            for item_id, name, category in candidates
+            if (item_type := resolve(name, category))
+        ]
+        if updates:
+            with self._connection:
+                self._connection.executemany(
+                    """
+                    UPDATE user_inventory_items SET item_type = ?
+                    WHERE user_id = ? AND id = ? AND item_name = ? AND category = ?
+                        AND TRIM(COALESCE(item_type, '')) = ''
+                    """,
+                    updates,
+                )
 
     async def user_inventory_items(
         self,

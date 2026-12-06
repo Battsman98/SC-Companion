@@ -3728,7 +3728,9 @@ async def _web_inventory_items(
 ) -> list[dict[str, Any]]:
     selected_type = (item_type or "").strip()
     catalog_type_filter = selected_type.casefold() in CATALOG_INVENTORY_ITEM_TYPES
-    items = await state().cache.user_inventory_items(
+    cache = state().cache
+    await cache.backfill_user_inventory_item_types(user_id, _resolve_missing_inventory_item_type)
+    items = await cache.user_inventory_items(
         user_id,
         location.strip() if location else None,
         category.strip() if category else None,
@@ -3748,7 +3750,9 @@ async def _web_inventory_items(
 
 @app.get("/api/me/inventory/facets")
 async def my_inventory_facets(user=Depends(require_user)) -> dict[str, list[str]]:
-    facets = await state().cache.user_inventory_facets(user.id)
+    cache = state().cache
+    await cache.backfill_user_inventory_item_types(user.id, _resolve_missing_inventory_item_type)
+    facets = await cache.user_inventory_facets(user.id)
     categories = {_normalize_text(value) for value in facets["categories"]}
     item_types = {_normalize_text(value) for value in facets["item_types"]}
     if "attachments" not in item_types and categories & {"weapons", "personal weapons"}:
@@ -4998,12 +5002,16 @@ def _inventory_type_from_catalog(name: str, category: str | None) -> str | None:
     return item_type if not selected_category or selected_category == catalog_category.casefold() else None
 
 
+def _resolve_missing_inventory_item_type(name: str, category: str) -> str | None:
+    return _inventory_type_from_catalog(name, category) or _inventory_catalog_item_type(name, category)
+
+
 def _inventory_catalog_item_type(name: str, category: str | None) -> str | None:
-    normalized = _normalize_text(name)
+    normalized = f" {' '.join(re.findall(r'[a-z0-9]+', name.casefold()))} "
     word_groups = {
         "Armor": (
             ("Helmet", ("helmet",)),
-            ("Core", ("torso", "chest", "core armor")),
+            ("Core", ("torso", "chest", "core")),
             ("Arm Armor", ("arm armor", "arms")),
             ("Leg Armor", ("leg armor", "legs")),
             ("Backpack", ("backpack",)),
@@ -5019,9 +5027,10 @@ def _inventory_catalog_item_type(name: str, category: str | None) -> str | None:
         ),
         "Weapons": (
             ("Attachments", ("scope", "optic", "suppressor", "compensator", "attachment")),
+            ("Medical", ("paramed", "medical device")),
             ("Sidearm", ("pistol", "sidearm")),
             ("Melee", ("knife", "melee")),
-            ("Primary", ("rifle", "shotgun", "smg", "lmg", "sniper", "launcher", "railgun")),
+            ("Primary", ("rifle", "shotgun", "smg", "lmg", "hmg", "sniper", "launcher", "railgun", "crossbow")),
         ),
         "Utility": (
             ("Medical", ("medical", "medpen", "med pen", "paramed")),
@@ -5063,8 +5072,11 @@ def _inventory_catalog_item_type(name: str, category: str | None) -> str | None:
             ("Container", ("container",)),
         ),
     }
-    for item_type, terms in word_groups.get(category or "", ()):
-        if any(term in normalized for term in terms):
+    selected_category = _normalize_text(category)
+    if selected_category == "personal weapons":
+        selected_category = "weapons"
+    for item_type, terms in word_groups.get(selected_category.title(), ()):
+        if any(f" {term} " in normalized for term in terms):
             return item_type
     return None
 
