@@ -2955,7 +2955,10 @@ async function exportInventory() {
     options.categories.forEach((category) => params.append("category", category));
     if (options.location) params.set("location", options.location);
     if (options.filename) params.set("filename", options.filename);
-    if (options.selling) params.set("selling", "true");
+    if (options.selling) {
+      params.set("selling", "true");
+      if (options.sellerDiscount !== "") params.set("seller_discount", options.sellerDiscount);
+    }
     window.location.href = `/api/me/inventory/export?${params.toString()}`;
   } catch (error) {
     outputs.inventory.innerHTML = errorMessage(error.message);
@@ -2974,7 +2977,12 @@ function chooseInventoryExportOptions(facets, hasSearchFilters) {
     backdrop.innerHTML = `<section class="inventory-export-dialog" role="dialog" aria-modal="true" aria-labelledby="inventoryExportTitle">
       <h2 id="inventoryExportTitle">Export Inventory</h2>
       <label class="inventory-export-selling"><input type="checkbox" data-inventory-export-selling> <span>Prepare this Excel file for selling items</span></label>
-      <p class="inventory-export-help">Compares UEX terminal buyback averages with current player-seller marketplace averages, then estimates totals using the player price when available.</p>
+      <div data-inventory-export-discount-field hidden>
+        <label class="inventory-export-station"><span>Seller discount (%)</span>
+          <input type="number" min="0" max="100" step="any" placeholder="Optional, e.g. 50" data-inventory-export-discount>
+        </label>
+      </div>
+      <p class="inventory-export-help">My price uses the UEX player-seller average when available, or the terminal buyback average. A seller discount reduces that price.</p>
       ${hasSearchFilters ? `<label class="inventory-export-selling"><input type="checkbox" data-inventory-export-search> <span>Include current search and item type filters</span></label>` : ""}
       <label class="inventory-export-station"><span>Station to export</span>
         <select data-inventory-export-location>
@@ -2998,18 +3006,24 @@ function chooseInventoryExportOptions(facets, hasSearchFilters) {
       resolve(value);
     };
     const onKeyDown = (event) => { if (event.key === "Escape") finish(null); };
+    const selling = backdrop.querySelector("[data-inventory-export-selling]");
+    const discountField = backdrop.querySelector("[data-inventory-export-discount-field]");
+    const discount = backdrop.querySelector("[data-inventory-export-discount]");
+    selling.addEventListener("change", () => { discountField.hidden = !selling.checked; });
     backdrop.addEventListener("click", (event) => { if (event.target === backdrop) finish(null); });
     backdrop.querySelector("[data-inventory-export-cancel]").addEventListener("click", () => finish(null));
     backdrop.querySelector("[data-inventory-export-all]").addEventListener("click", () => backdrop.querySelectorAll('.inventory-export-categories input').forEach((input) => { input.checked = true; }));
     backdrop.querySelector("[data-inventory-export-none]").addEventListener("click", () => backdrop.querySelectorAll('.inventory-export-categories input').forEach((input) => { input.checked = false; }));
     backdrop.querySelector("[data-inventory-export-accept]").addEventListener("click", () => {
+      if (selling.checked && !discount.reportValidity()) return;
       const selected = [...backdrop.querySelectorAll('.inventory-export-categories input:checked')].map((input) => input.value);
       if (categories.length && !selected.length) {
         backdrop.querySelector("fieldset").classList.add("inventory-export-selection-error");
         return;
       }
       finish({
-        selling: backdrop.querySelector("[data-inventory-export-selling]").checked,
+        selling: selling.checked,
+        sellerDiscount: discount.value,
         useSearchFilters: backdrop.querySelector("[data-inventory-export-search]")?.checked || false,
         location: backdrop.querySelector("[data-inventory-export-location]").value,
         filename: backdrop.querySelector("[data-inventory-export-filename]").value.trim(),

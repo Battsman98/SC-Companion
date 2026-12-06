@@ -6,6 +6,7 @@ import io
 import re
 from contextlib import closing
 from dataclasses import dataclass
+from itertools import chain, islice
 from urllib.parse import parse_qs, quote, urlparse
 from zipfile import BadZipFile, ZipFile
 
@@ -115,10 +116,17 @@ def parse_store_inventory_xlsx(data: bytes) -> ParsedStoreInventory:
             raise ValueError("The Excel inventory file needs a worksheet.")
         sheet.reset_dimensions()
         rows = sheet.iter_rows(values_only=True, max_col=MAX_STORE_WORKBOOK_COLUMNS)
-        first_row = next(rows, None)
-        if not first_row:
+        leading_rows = list(islice(rows, 3))
+        if not leading_rows:
             raise ValueError("The Excel inventory file needs a header row.")
-        headers = {_normalize_header(value): index for index, value in enumerate(first_row) if value is not None}
+        header_offset = 0
+        for offset, row in enumerate(leading_rows):
+            labels = {_normalize_header(value) for value in row if value is not None}
+            if {"name", "item type", "quantity"} <= labels:
+                header_offset = offset
+                break
+        header_row = leading_rows[header_offset]
+        headers = {_normalize_header(value): index for index, value in enumerate(header_row) if value is not None}
         name_index = _find_header_index(headers, "item name", "name", "item", "product")
         if name_index is None:
             raise ValueError("The Excel inventory file needs a Name or Item Name column.")
@@ -128,12 +136,14 @@ def parse_store_inventory_xlsx(data: bytes) -> ParsedStoreInventory:
         location_index = _find_header_index(headers, "location", "station")
         category_index = _find_header_index(headers, "category")
         price_indices = [
+            _find_header_index(headers, "my price", "my price auec"),
             _find_header_index(headers, "store price auec", "price auec", "unit price", "price"),
             _find_header_index(headers, "average uex player seller price auec"),
             _find_header_index(headers, "average uex terminal sell price auec"),
         ]
         items: list[StoreInventoryItem] = []
-        for row_number, row in enumerate(rows, start=2):
+        data_rows = chain(leading_rows[header_offset + 1:], rows)
+        for row_number, row in enumerate(data_rows, start=header_offset + 2):
             if row_number > MAX_STORE_WORKBOOK_ROWS:
                 raise ValueError("The Excel inventory exceeds the worksheet row limit.")
             name = _xlsx_cell(row, name_index)
@@ -207,4 +217,7 @@ def _clean_cell(value: object) -> str | None:
 def _xlsx_cell(row: tuple, index: int | None) -> str | None:
     if index is None or index >= len(row):
         return None
-    return _clean_cell(row[index])
+    value = row[index]
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and value == 0:
+        return "0"
+    return _clean_cell(value)

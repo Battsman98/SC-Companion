@@ -16,7 +16,7 @@ import time
 from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
@@ -4202,10 +4202,21 @@ async def export_my_inventory(
     selling: bool = False,
     filename: str = Query(default="station-inventory.xlsx", max_length=80),
     item_type: str | None = None,
+    seller_discount: Annotated[float | None, Query(ge=0, le=100)] = None,
     user=Depends(require_user),
 ) -> Response:
+    from decimal import Decimal, ROUND_HALF_UP
+
     from openpyxl import Workbook
-    from openpyxl.styles import Font
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.utils import get_column_letter
+
+    safe_filename = filename.strip().encode("ascii", "ignore").decode("ascii")
+    safe_filename = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "-", safe_filename).strip(" .")
+    if safe_filename.casefold().endswith(".xlsx"):
+        safe_filename = safe_filename[:-5].strip(" .")
+    title = (safe_filename or "station-inventory")[:75].rstrip(" .")
+    safe_filename = f"{title}.xlsx"
 
     items = await _web_inventory_items(
         user.id,
@@ -4234,12 +4245,23 @@ async def export_my_inventory(
         headers.extend([
             "Average UEX Terminal Sell Price (aUEC)",
             "Average UEX Player Seller Price (aUEC)",
-            "Price Source",
+            "My price",
             "Estimated Sell Total (aUEC)",
         ])
+    sheet.append([title])
+    sheet["A1"].data_type = "s"
+    sheet.merge_cells(start_row=1, start_column=1, end_row=1, end_column=len(headers))
+    sheet["A1"].font = Font(size=24, bold=True, color="FFFFFF")
+    sheet["A1"].fill = PatternFill("solid", fgColor="253447")
+    sheet["A1"].alignment = Alignment(vertical="center", indent=1)
+    sheet.row_dimensions[1].height = 38
+    if selling:
+        sheet.append(["Seller discount", None if seller_discount is None else seller_discount / 100])
+        sheet["A2"].font = Font(bold=True)
+        sheet["B2"].number_format = "0.00%"
     sheet.append(headers)
-    for cell in sheet[1]:
-        cell.font = Font(bold=True)
+    header_row = sheet.max_row
+    multiplier = 1 - Decimal(str(seller_discount or 0)) / 100
     for item in items:
         row = [
                 item["location"],
@@ -4258,29 +4280,42 @@ async def export_my_inventory(
             terminal_price = comparison.get("terminal_average")
             player_price = comparison.get("player_average")
             selected_price = player_price if player_price is not None else terminal_price
+            my_price = (
+                (Decimal(str(selected_price)) * multiplier).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                if selected_price is not None else None
+            )
             row.extend([
-                terminal_price if terminal_price is not None else "",
-                player_price if player_price is not None else "",
-                "UEX Player Marketplace" if player_price is not None else ("UEX Terminal Buyback" if terminal_price is not None else ""),
-                selected_price * float(item["quantity"]) if selected_price is not None else "",
+                terminal_price,
+                player_price,
+                my_price,
+                my_price * Decimal(str(item["quantity"])) if my_price is not None else None,
             ])
         sheet.append(row)
+    edge = Side(style="thin", color="D1D5DB")
+    border = Border(left=edge, right=edge, top=edge, bottom=edge)
+    for row_number, cells in enumerate(sheet.iter_rows(min_row=header_row), header_row):
+        is_header = row_number == header_row
+        color = "DCE4ED" if is_header else "FFFFFF" if (row_number - header_row) % 2 else "F2F2F2"
+        fill = PatternFill("solid", fgColor=color)
+        for cell in cells:
+            cell.fill = fill
+            cell.border = border
+            if is_header:
+                cell.font = Font(bold=True, color="253447")
+            elif selling and cell.column >= 10:
+                cell.number_format = "#,##0.00"
     if selling:
-        for row_number in range(2, sheet.max_row + 1):
-            for column_number in (10, 11, 13):
-                sheet.cell(row=row_number, column=column_number).number_format = '#,##0.00'
-    sheet.freeze_panes = "A2"
-    sheet.auto_filter.ref = sheet.dimensions
-    for column in sheet.columns:
+        for cell in sheet[2][:2]:
+            cell.border = border
+    sheet["A1"].border = border
+    sheet.sheet_view.showGridLines = False
+    sheet.freeze_panes = f"A{header_row + 1}"
+    sheet.auto_filter.ref = f"A{header_row}:{get_column_letter(len(headers))}{sheet.max_row}"
+    for index, column in enumerate(sheet.iter_cols(min_row=header_row), 1):
         max_length = max(len(str(cell.value or "")) for cell in column)
-        sheet.column_dimensions[column[0].column_letter].width = min(max(max_length + 2, 12), 48)
+        sheet.column_dimensions[get_column_letter(index)].width = min(max(max_length + 4, 12), 52)
     output = BytesIO()
     workbook.save(output)
-    safe_filename = filename.strip().encode("ascii", "ignore").decode("ascii")
-    safe_filename = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "-", safe_filename).strip(" .")
-    if safe_filename.casefold().endswith(".xlsx"):
-        safe_filename = safe_filename[:-5].strip(" .")
-    safe_filename = (safe_filename or "station-inventory")[:75].rstrip(" .") + ".xlsx"
     return Response(
         content=output.getvalue(),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",

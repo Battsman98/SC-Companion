@@ -3,12 +3,15 @@ from io import BytesIO
 from types import SimpleNamespace
 
 from openpyxl import load_workbook
+import pytest
 
 import src.web as web
 from src.cache import SQLiteCache
+from src.trade_stores import parse_store_inventory_xlsx
 
 
-def test_inventory_export_filters_categories_blanks_notes_and_adds_sell_prices(monkeypatch) -> None:
+@pytest.mark.parametrize(("discount", "price"), [(None, 500), (50, 250), (100, 0)])
+def test_inventory_export_filters_categories_blanks_notes_and_adds_sell_prices(monkeypatch, discount, price) -> None:
     items = [
         {
             "name": "FS-9 LMG",
@@ -59,33 +62,39 @@ def test_inventory_export_filters_categories_blanks_notes_and_adds_sell_prices(m
             selling=True,
             filename="My Everus / Weapons.xlsx",
             item_type=" Primary ",
+            seller_discount=discount,
             user=SimpleNamespace(id=7),
         )
     )
 
     sheet = load_workbook(BytesIO(response.body), data_only=False).active
-    headers = [cell.value for cell in sheet[1]]
+    assert sheet["A1"].value == "My Everus - Weapons"
+    assert sheet["A1"].font.bold and sheet["A1"].font.sz == 24
+    assert sheet["B2"].value == (None if discount is None else discount / 100)
+    headers = [cell.value for cell in sheet[3]]
     assert "Updated At" not in headers
     assert headers[:6] == ["Location", "Category", "Item Type", "Quantity", "Name", "Size"]
     assert "Selected Sell Price (aUEC)" not in headers
     assert headers[-4:] == [
         "Average UEX Terminal Sell Price (aUEC)",
         "Average UEX Player Seller Price (aUEC)",
-        "Price Source",
+        "My price",
         "Estimated Sell Total (aUEC)",
     ]
-    assert sheet.max_row == 2
-    assert sheet["D2"].value == 2
-    assert sheet["E2"].value == "FS-9 LMG"
-    assert sheet["F2"].value is None
-    assert sheet["I2"].value is None
-    assert sheet["J2"].value == 125.5
-    assert sheet["K2"].value == 500
-    assert sheet["L2"].value == "UEX Player Marketplace"
-    assert sheet["M2"].value == 1000
-    assert sheet.freeze_panes == "A2"
-    assert sheet.auto_filter.ref == "A1:M2"
+    assert sheet.max_row == 4
+    assert sheet["D4"].value == 2
+    assert sheet["E4"].value == "FS-9 LMG"
+    assert sheet["F4"].value is None
+    assert sheet["I4"].value is None
+    assert sheet["J4"].value == 125.5
+    assert sheet["K4"].value == 500
+    assert sheet["L4"].value == price
+    assert sheet["M4"].value == price * 2
+    assert sheet["M4"].border.left.style == "thin"
+    assert sheet.freeze_panes == "A4"
+    assert sheet.auto_filter.ref == "A3:M4"
     assert response.headers["content-disposition"] == 'attachment; filename="My Everus - Weapons.xlsx"'
+    assert parse_store_inventory_xlsx(response.body).items[0].price == str(price)
 
 
 def test_inventory_export_backfills_blank_types_before_filtering(tmp_path, monkeypatch) -> None:
@@ -103,7 +112,7 @@ def test_inventory_export_backfills_blank_types_before_filtering(tmp_path, monke
             filename="inventory.xlsx", item_type="Primary", user=SimpleNamespace(id=7),
         )
         sheet = load_workbook(BytesIO(response.body), read_only=True).active
-        assert [(row[2], row[4]) for row in list(sheet.values)[1:]] == [("Primary", "Novian Crossbow")]
+        assert [(row[2], row[4]) for row in list(sheet.values)[2:]] == [("Primary", "Novian Crossbow")]
 
         saved = {item["name"]: item["item_type"] for item in await cache.user_inventory_items(7)}
         assert saved == {

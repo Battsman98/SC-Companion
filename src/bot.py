@@ -460,7 +460,7 @@ def build_marketplace_store_guide_embed(command_channel_id: int | None = None) -
                "• Enable **Prepare this Excel file for selling items** so the file includes UEX selling costs.\n"
                "• Attach that file in `inventory_file`.\n"
                "• The store imports item name, quantity, quality, notes, category, location, and costs.\n"
-               "• Pricing uses Average UEX Player Seller Price first, then Average UEX Terminal Sell Price.\n"
+               "• Pricing uses My price when present, then Average UEX Player Seller Price, then Average UEX Terminal Sell Price.\n"
                "• An uploaded workbook is a snapshot. Upload a new workbook when inventory changes."),
         inline=False,
     )
