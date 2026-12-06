@@ -1161,8 +1161,6 @@ class GameAssistBot(commands.Bot):
         await self._run_startup_step("create Bot Manager role", self.ensure_bot_manager_role)
         if self.settings.approval_authority:
             await self._run_startup_step("provision loot report reviews", self.ensure_loot_review_channel)
-        await self._run_startup_step("provision changelog channels", self.ensure_changelog_channels)
-        await self._run_startup_step("record deployment changelog", self.record_deployment)
         await self._run_startup_step("provision Visitor hub", self.ensure_visitor_access)
         await self._run_startup_step("provision membership applications", self.ensure_membership_applications)
         await self._run_startup_step("refresh Bot Manager channel access", self.ensure_bot_manager_role)
@@ -1200,8 +1198,6 @@ class GameAssistBot(commands.Bot):
             self._cz_timers_task = asyncio.create_task(self._cz_timers_loop())
         if self._item_catalog_task is None:
             self._item_catalog_task = asyncio.create_task(self._item_catalog_sync_loop())
-        if self._website_deployment_task is None:
-            self._website_deployment_task = asyncio.create_task(self._website_deployment_monitor_loop())
         if self._anniversary_task is None:
             self._anniversary_task = asyncio.create_task(self._anniversary_role_loop())
         if self._trade_store_sync_task is None:
