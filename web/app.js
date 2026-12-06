@@ -2942,9 +2942,14 @@ async function exportInventory() {
   }
   try {
     const facets = await api("/api/me/inventory/facets");
-    const options = await chooseInventoryExportOptions(facets);
-    if (!options) return;
     const params = new URLSearchParams(inventoryFilterParams());
+    const hasSearchFilters = params.has("query") || params.has("item_type");
+    const options = await chooseInventoryExportOptions(facets, hasSearchFilters);
+    if (!options) return;
+    if (!options.useSearchFilters) {
+      params.delete("query");
+      params.delete("item_type");
+    }
     params.delete("category");
     params.delete("location");
     options.categories.forEach((category) => params.append("category", category));
@@ -2957,7 +2962,7 @@ async function exportInventory() {
   }
 }
 
-function chooseInventoryExportOptions(facets) {
+function chooseInventoryExportOptions(facets, hasSearchFilters) {
   return new Promise((resolve) => {
     const categories = facets.categories || [];
     const locations = facets.locations || [];
@@ -2970,6 +2975,7 @@ function chooseInventoryExportOptions(facets) {
       <h2 id="inventoryExportTitle">Export Inventory</h2>
       <label class="inventory-export-selling"><input type="checkbox" data-inventory-export-selling> <span>Prepare this Excel file for selling items</span></label>
       <p class="inventory-export-help">Compares UEX terminal buyback averages with current player-seller marketplace averages, then estimates totals using the player price when available.</p>
+      ${hasSearchFilters ? `<label class="inventory-export-selling"><input type="checkbox" data-inventory-export-search> <span>Include current search and item type filters</span></label>` : ""}
       <label class="inventory-export-station"><span>Station to export</span>
         <select data-inventory-export-location>
           <option value="">All stations</option>
@@ -3004,6 +3010,7 @@ function chooseInventoryExportOptions(facets) {
       }
       finish({
         selling: backdrop.querySelector("[data-inventory-export-selling]").checked,
+        useSearchFilters: backdrop.querySelector("[data-inventory-export-search]")?.checked || false,
         location: backdrop.querySelector("[data-inventory-export-location]").value,
         filename: backdrop.querySelector("[data-inventory-export-filename]").value.trim(),
         categories: selected,
