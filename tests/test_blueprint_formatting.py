@@ -123,6 +123,7 @@ def test_build_multi_mining_signature_embed_shows_shared_signatures_only() -> No
 
     assert embed.title == "Mining Signature Match"
     assert "Materials: Gold, Borase" in embed.description
+    assert "https://sccompanion.org/#tool=mining&material=gold%2C+borase" in embed.fields[-1].value
     assert "3,570:" in embed.fields[0].value
     assert "3,585:" in embed.fields[0].value
     assert "3,600:" in embed.fields[0].value
@@ -166,12 +167,14 @@ def test_build_mining_embed_groups_locations_and_omits_kind() -> None:
         ],
     )
 
-    embed = build_mining_embed(result)
+    embed = build_mining_embed(result, "Stanton", "HUR-L1", material="3570")
     locations = _format_mining_location_page(result)
 
     assert "Code: BORA" in embed.description
     assert "Rock Signatures:\n3,570:" in embed.description
     assert "Kind" not in embed.description
+    assert "https://sccompanion.org/#tool=mining&material=3570&system=Stanton&planet=HUR-L1" in embed.description
+    assert embed.url == result.source_url
     assert "**Stanton**" in locations
     assert "Lagrange Points: HUR-L1" in locations
     assert "**Pyro**" in locations

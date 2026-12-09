@@ -468,6 +468,42 @@ function showToolPanel(tab, id) {
   updateToolContainers(tab);
 }
 
+async function openLookupLink(missionFacets) {
+  const hash = window.location.hash;
+  const params = new URLSearchParams(hash.slice(1));
+  const action = params.get("tool");
+  const lookupActions = ["ship", "commodity", "trade", "mining", "blueprints", "missions", "wikelo", "items", "lootItems"];
+  if (!lookupActions.includes(action)) return;
+
+  const form = document.querySelector(`form[data-action="${action}"]`);
+  const tab = form?.closest(".tab-panel");
+  if (!tab) return;
+  activateTab(tab.id);
+  showToolPanel(tab, form.dataset.toolId);
+
+  if (action === "missions") await missionFacets;
+  if (window.location.hash !== hash) return;
+
+  form.reset();
+  let hasSearch = false;
+  for (const field of form.elements) {
+    const value = params.get(field.name);
+    if (!value?.trim() || !field.matches("input, select")) continue;
+    if (field instanceof HTMLSelectElement) {
+      const option = Array.from(field.options).find((item) => item.value.toLowerCase() === value.toLowerCase());
+      if (option) {
+        field.value = option.value;
+      } else if (field.hasAttribute("data-mission-facet") || field.name === "stay_system") {
+        field.add(new Option(value, value, false, true));
+      }
+    } else {
+      field.value = value;
+    }
+    hasSearch = true;
+  }
+  if (hasSearch) form.requestSubmit();
+}
+
 function updateToolContainers(tab) {
   tab.querySelectorAll(":scope > .two-column").forEach((container) => {
     container.classList.toggle("has-active-tool", Boolean(container.querySelector(".tool-panel.active")));
@@ -529,7 +565,7 @@ async function handleForm(action, form) {
     }
     if (action === "items") {
       setLoading(outputs.items);
-      const params = queryParams(data, ["query", "category", "section", "size"]);
+      const params = queryParams(data, ["query", "category", "section", "size", "location"]);
       renderCards(outputs.items, await api(`/api/items?${params}`), renderItem);
     }
     if (action === "lootItems") {
@@ -738,11 +774,11 @@ function renderMining(item) {
 
 function renderMiningSignatureMatch(item) {
   return card(item.material_name, [
-    ["Search", item.query],
+    ["Search", escapeHtml(item.query)],
     ["Materials", item.materials?.join(", ")],
     ["Best location matches", item.ranked_locations?.slice(0, 12).map((entry) => `${escapeHtml([entry.system, entry.location].filter(Boolean).join(" / "))}: ${escapeHtml(entry.materials.join(", "))}`).join("<br>")],
     ["Rock signatures", rockSignatureClusters(item.rock_signatures)],
-    ["Not found", item.missing?.join(", ")],
+    ["Not found", item.missing?.map(escapeHtml).join(", ")],
     ["Source", item.source_name],
   ]);
 }
@@ -967,13 +1003,13 @@ function renderTrade(route, request = {}) {
     : "";
   return card(request.circular_only === "false" ? "Flexible Route" : "Circular Route", [
     ["Ship", route.ship],
-    ["Starting Point", request.starting_point],
+    ["Starting Point", escapeHtml(request.starting_point)],
     ["Cargo", `${route.cargo_capacity_scu} SCU`],
     ["Starting Cash", money(route.investment)],
     ["Max Stops", request.max_stops],
     ["Estimated Loop Profit", money(profit)],
     ["Estimated Ending Cash", money(endingCash)],
-    ["Stay In System", request.stay_system === "yes" ? "Yes" : "No"],
+    ["Stay In System", request.stay_system === "yes" ? "Yes" : escapeHtml(request.stay_system || "No")],
     ["Loop", loopDescription],
     ["Route Legs", `${legs}${returnLine}`],
   ], `<p class="result-source">Source: ${escapeHtml(route.source_name)} average prices, stock, and demand</p>`);
@@ -5467,7 +5503,9 @@ void measureBrowserLanguage();
 setInterval(sendActivityHeartbeat, 60_000);
 document.addEventListener("visibilitychange", sendActivityHeartbeat);
 loadShipFacets();
-loadMissionFacets();
+const missionFacetsReady = loadMissionFacets();
+void openLookupLink(missionFacetsReady);
+window.addEventListener("hashchange", () => void openLookupLink(missionFacetsReady));
 loadTimers();
 setInterval(loadTimers, 60_000);
 setInterval(() => {

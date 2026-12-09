@@ -8,7 +8,7 @@ import time
 from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 import aiohttp
 import discord
@@ -5457,11 +5457,11 @@ async def mining_command(
     result = await apply_community_mining_locations(bot.cache, result)
 
     kwargs = {
-        "embed": build_mining_embed(result, system, planet),
+        "embed": build_mining_embed(result, system, planet, material=material),
         "ephemeral": True,
     }
     if _mining_location_page_count(result) > 1:
-        kwargs["view"] = MiningLocationView(result, system, planet)
+        kwargs["view"] = MiningLocationView(result, system, planet, material=material)
     await interaction.followup.send(**kwargs)
 
 
@@ -5778,14 +5778,17 @@ class MiningLocationView(discord.ui.View):
         system: str | None = None,
         planet: str | None = None,
         page: int = 1,
+        *,
+        material: str | None = None,
     ) -> None:
         super().__init__(timeout=300)
         self.result = result
         self.system = system
         self.planet = planet
         self.page = page
+        self.material = material
         if not system and _mining_location_page_count(result) > 1:
-            self.add_item(MiningSystemSelect(result, planet))
+            self.add_item(MiningSystemSelect(result, planet, material))
         self._sync_buttons()
 
     def _sync_buttons(self) -> None:
@@ -5799,7 +5802,7 @@ class MiningLocationView(discord.ui.View):
         self.page = max(1, self.page - 1)
         self._sync_buttons()
         await interaction.response.edit_message(
-            embed=build_mining_embed(self.result, self.system, self.planet, page=self.page),
+            embed=build_mining_embed(self.result, self.system, self.planet, page=self.page, material=self.material),
             view=self,
         )
 
@@ -5809,13 +5812,15 @@ class MiningLocationView(discord.ui.View):
         self.page = min(_mining_location_page_count(self.result), self.page + 1)
         self._sync_buttons()
         await interaction.response.edit_message(
-            embed=build_mining_embed(self.result, self.system, self.planet, page=self.page),
+            embed=build_mining_embed(self.result, self.system, self.planet, page=self.page, material=self.material),
             view=self,
         )
 
 
 class MiningSystemSelect(discord.ui.Select):
-    def __init__(self, result: MiningLocationResult, planet: str | None = None) -> None:
+    def __init__(
+        self, result: MiningLocationResult, planet: str | None = None, material: str | None = None,
+    ) -> None:
         options = [
             discord.SelectOption(label=group.system, value=group.system)
             for group in result.location_groups or []
@@ -5830,13 +5835,17 @@ class MiningSystemSelect(discord.ui.Select):
         )
         self.result = result
         self.planet = planet
+        self.material = material
 
     async def callback(self, interaction: discord.Interaction) -> None:
         system = self.values[0]
         result = _mining_result_for_system(self.result, system)
-        view = MiningLocationView(result, system, self.planet) if _mining_location_page_count(result) > 1 else None
+        view = (
+            MiningLocationView(result, system, self.planet, material=self.material)
+            if _mining_location_page_count(result) > 1 else None
+        )
         await interaction.response.edit_message(
-            embed=build_mining_embed(result, system, self.planet),
+            embed=build_mining_embed(result, system, self.planet, material=self.material),
             view=view,
         )
 
@@ -6066,7 +6075,9 @@ async def wikelo_command(
             )
             return
         await interaction.followup.send(
-            embeds=[build_wikelo_embed(result) for result in results], ephemeral=True,
+            content=_companion_lookup_link("wikelo", query=item),
+            embeds=[build_wikelo_embed(result) for result in results],
+            ephemeral=True,
         )
     except Exception:
         logging.exception("Wikelo command failed")
@@ -6099,7 +6110,11 @@ class WikeloContractSelect(discord.ui.Select):
 
     async def callback(self, interaction: discord.Interaction) -> None:
         result = self.results[int(self.values[0])]
-        await interaction.response.edit_message(embed=build_wikelo_embed(result), view=None)
+        await interaction.response.edit_message(
+            content=_companion_lookup_link("wikelo", query=result.name),
+            embed=build_wikelo_embed(result),
+            view=None,
+        )
 
 
 class WikeloBrowseView(discord.ui.View):
@@ -6179,6 +6194,7 @@ async def mission_command(
         }
         next_results = await bot.sources.lookup_missions(**filters, limit=10, page=2)
         await interaction.followup.send(
+            content=_companion_lookup_link("missions", **filters),
             embeds=[build_mission_embed(result) for result in results],
             view=MissionResultsView(bot.sources, filters, page=1, has_next=bool(next_results)),
             ephemeral=True,
@@ -10122,6 +10138,20 @@ def _format_duration(seconds: int) -> str:
     return f"{minutes} min"
 
 
+def _companion_lookup_link(tool: str, **filters: str | int | float | None) -> str:
+    params = {"tool": tool}
+    params.update({key: str(value) for key, value in filters.items() if value is not None and value != ""})
+    return f"[View on SC Companion](https://sccompanion.org/#{urlencode(params)})"
+
+
+def _add_companion_lookup(
+    embed: discord.Embed, tool: str, **filters: str | int | float | None,
+) -> None:
+    link = _companion_lookup_link(tool, **filters)
+    if len(link) <= 1024:
+        embed.add_field(name="More Details", value=link, inline=False)
+
+
 def build_ship_embed(result: ShipResult) -> discord.Embed:
     embed = discord.Embed(
         title=result.name,
@@ -10147,6 +10177,7 @@ def build_ship_embed(result: ShipResult) -> discord.Embed:
 
     embed.add_field(name="Pledge Store", value=_format_pledge(result), inline=False)
     embed.add_field(name="In-Game Purchase", value=_format_purchases(result), inline=False)
+    _add_companion_lookup(embed, "ship", query=result.name)
     embed.set_footer(text=f"Source: {result.source_name} + UEX pledge/pricing data")
     return embed
 
@@ -10194,6 +10225,9 @@ def build_commodity_embed(
         value=f"{result.source_name} · [View on UEX]({uex_url})",
         inline=False,
     )
+    _add_companion_lookup(
+        embed, "commodity", name=result.name, purchase_system=purchase_filter, sell_system=sell_filter,
+    )
     return embed
 
 
@@ -10207,6 +10241,8 @@ def build_mining_embed(
     system: str | None = None,
     planet: str | None = None,
     page: int = 1,
+    *,
+    material: str | None = None,
 ) -> discord.Embed:
     page_count = _mining_location_page_count(result)
     description = [
@@ -10222,6 +10258,9 @@ def build_mining_embed(
     flags = _format_mining_flags(result)
     if flags:
         description.append(_line("Flags", flags))
+    description.append(
+        _companion_lookup_link("mining", material=material or result.material_name, system=system, planet=planet)
+    )
 
     embed = discord.Embed(
         title=f"{result.material_name} Mining",
@@ -10273,6 +10312,7 @@ async def build_multi_mining_signature_embed(
         else "No shared rock signatures found for those materials.",
         inline=False,
     )
+    _add_companion_lookup(embed, "mining", material=query)
     embed.set_footer(text="Multi-material mining searches show shared rock signatures only.")
     return embed
 
@@ -10317,6 +10357,10 @@ def build_blueprint_embed(
         name=field_name,
         value=_format_blueprint_missions(result.missions, page=mission_page),
         inline=False,
+    )
+    _add_companion_lookup(
+        embed, "blueprints", query=result.name, category=category, material=material,
+        mission_type=mission_type, contractor=contractor,
     )
     embed.set_footer(text=result.version or "Current version")
     return embed
@@ -10385,6 +10429,9 @@ def build_blueprint_selection_embed(
         value=_limit_lines(lines, 1000),
         inline=False,
     )
+    _add_companion_lookup(
+        embed, "blueprints", category=category, material=material, mission_type=mission_type, contractor=contractor,
+    )
     page_hint = f"Page {page}"
     if has_next:
         page_hint = f"{page_hint} | More results available"
@@ -10424,6 +10471,7 @@ def build_item_locator_selection_embed(
         for index, result in enumerate(results[:25], start=1)
     ]
     embed.add_field(name="Available Items", value=_limit_lines(lines, 1000), inline=False)
+    _add_companion_lookup(embed, "items", query=name, category=category, section=section, size=size, location=location)
     page_hint = f"Page {page}"
     if has_next:
         page_hint = f"{page_hint} | More results available"
@@ -10457,6 +10505,9 @@ def build_item_locator_embed(
         color=discord.Color.green(),
     )
     embed.add_field(name="Purchase Locations", value=_format_item_purchase_locations(result.purchases), inline=False)
+    _add_companion_lookup(
+        embed, "items", query=result.name, category=category, section=section, size=size, location=location,
+    )
     embed.set_footer(text=f"Source: {result.source_name}")
     return embed
 
@@ -10503,6 +10554,7 @@ def build_loot_item_embed(
         value=f"[Star Citizen Wiki]({result.wiki_url}) • [Live prices on UEX]({result.uex_url})",
         inline=False,
     )
+    _add_companion_lookup(embed, "lootItems", query=result.name)
     if result.image_url:
         embed.set_thumbnail(url=result.image_url)
     embed.set_footer(text="Item data: Star Citizen Wiki API • Prices: UEX • Unofficial community tool")
@@ -10527,6 +10579,7 @@ def build_wikelo_browse_embed(
         description=_limit_lines(lines, 3900),
         color=discord.Color.gold(),
     )
+    _add_companion_lookup(embed, "wikelo")
     page_hint = f"Page {page}"
     if has_next:
         page_hint += " · More contracts available"
@@ -10957,6 +11010,10 @@ def build_trade_route_embed(
         title="Circular Route",
         description="\n".join(line for line in description if line),
         color=discord.Color.teal(),
+    )
+    _add_companion_lookup(
+        embed, "trade", starting_point=starting_point, ship=result.ship, investment=result.investment,
+        max_stops=max_stops, stay_system=stay_system,
     )
 
     for index, leg in enumerate(result.legs, start=1):

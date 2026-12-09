@@ -74,7 +74,7 @@ def test_commodity_markets_show_location_update_age() -> None:
     assert "Updated: <t:1786100000:R>" in text
 
 
-def test_commodity_embed_links_to_uex_commodity_page() -> None:
+def test_commodity_embed_links_to_uex_and_companion() -> None:
     result = CommodityResult(
         name="Gold (Ore)",
         code="GOLD",
@@ -92,11 +92,16 @@ def test_commodity_embed_links_to_uex_commodity_page() -> None:
         source_name="UEX",
     )
 
-    embed = build_commodity_embed(result)
+    embed = build_commodity_embed(result, system="Stanton", sell_system="Pyro")
 
     source = next(field for field in embed.fields if field.name == "Source")
     assert source.value == (
         "UEX · [View on UEX](https://uexcorp.space/commodities/info/name/gold-ore/)"
+    )
+    details = next(field for field in embed.fields if field.name == "More Details")
+    assert details.value == (
+        "[View on SC Companion]"
+        "(https://sccompanion.org/#tool=commodity&name=Gold+%28Ore%29&purchase_system=Stanton&sell_system=Pyro)"
     )
 
 
