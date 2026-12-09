@@ -8,6 +8,7 @@ import time
 from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from textwrap import wrap
 from urllib.parse import urlencode, urlsplit
 
 import aiohttp
@@ -79,6 +80,8 @@ def timer_scope(bot: "GameAssistBot", guild_id: int | None) -> int | None:
 BLUEPRINT_PAGE_SIZE = 25
 BLUEPRINT_MISSION_LINES_PER_PAGE = 25
 MINING_LOCATION_LINES_PER_PAGE = 25
+MINING_LOCATION_PAGE_CHARACTERS = 1000
+MINING_LOCATION_PREVIEW_COUNT = 3
 MINING_COMMUNITY_LOCATIONS_CACHE_KEY = "mining:community-locations:v1"
 CZ_TIMER_DEFINITIONS = {
     "blue_keycard": ("Blue Keycards", 15 * 60),
@@ -5787,7 +5790,10 @@ class MiningLocationView(discord.ui.View):
         self.planet = planet
         self.page = page
         self.material = material
-        if not system and _mining_location_page_count(result) > 1:
+        if (
+            not system and _mining_location_page_count(result) > 1
+            and any(_mining_system_group_has_locations(group) for group in result.location_groups or [])
+        ):
             self.add_item(MiningSystemSelect(result, planet, material))
         self._sync_buttons()
 
@@ -10245,11 +10251,15 @@ def build_mining_embed(
     material: str | None = None,
 ) -> discord.Embed:
     page_count = _mining_location_page_count(result)
+    matching_systems = ", ".join(
+        group.system for group in result.location_groups or [] if _mining_system_group_has_locations(group)
+    )
     description = [
         _line("Code", result.code),
         _format_mining_signature_block(result.rock_signatures),
         _line("System Filter", system),
         _line("Location Filter", planet),
+        _line("Matching Systems", matching_systems if page_count > 1 and not system else None),
         _line("Location Basis", result.location_basis),
         _line("Refined Sell", _format_currency(result.refined_sell_price, "aUEC") if result.refined_sell_price else None),
         _line("Raw Sell", _format_currency(result.raw_sell_price, "aUEC") if result.raw_sell_price else None),
@@ -11339,30 +11349,28 @@ def _mining_location_lines(result: MiningLocationResult) -> list[str]:
     groups = result.location_groups or []
     if not groups and result.systems:
         groups = [
-            type(
-                "MiningLocationGroup",
-                (),
-                {
-                    "system": "All Systems",
-                    "lagrange_points": result.lagrange_points,
-                    "planets": result.planets,
-                    "moons": result.moons,
-                    "points_of_interest": result.points_of_interest,
-                },
-            )()
+            MiningSystemLocations(
+                system="All Systems",
+                lagrange_points=result.lagrange_points,
+                planets=result.planets,
+                moons=result.moons,
+                points_of_interest=result.points_of_interest,
+            )
         ]
 
     lines: list[str] = []
     for group in groups:
         detail_lines = [
-            _mining_location_detail_line("Lagrange Points", group.lagrange_points),
             _mining_location_detail_line("Planets", group.planets),
             _mining_location_detail_line("Moons", group.moons),
-            _mining_location_detail_line("Points of Interest", group.points_of_interest),
+            _mining_location_detail_line("Lagrange Points", group.lagrange_points, MINING_LOCATION_PREVIEW_COUNT),
         ]
         detail_lines = [line for line in detail_lines if line]
         if not detail_lines:
-            continue
+            sites = _mining_location_detail_line("Points of Interest", group.points_of_interest, MINING_LOCATION_PREVIEW_COUNT)
+            if not sites:
+                continue
+            detail_lines.append(sites)
         if lines:
             lines.append("")
         lines.append(f"**{group.system}**")
@@ -11411,10 +11419,13 @@ def _mining_result_for_system(result: MiningLocationResult, system: str) -> Mini
     )
 
 
-def _mining_location_detail_line(label: str, locations: list[str]) -> str | None:
+def _mining_location_detail_line(label: str, locations: list[str], limit: int | None = None) -> str | None:
     if not locations:
         return None
-    return f"{label}: {', '.join(locations)}"
+    visible = locations[:limit]
+    remaining = len(locations) - len(visible)
+    suffix = f" (+{remaining} more on the website)" if remaining else ""
+    return f"{label}: {', '.join(visible)}{suffix}"
 
 
 def _normalize_text(value: object) -> str:
@@ -11422,12 +11433,24 @@ def _normalize_text(value: object) -> str:
 
 
 def _mining_location_pages(result: MiningLocationResult) -> list[list[str]]:
-    lines = _mining_location_lines(result)
-    pages = [
-        lines[index : index + MINING_LOCATION_LINES_PER_PAGE]
-        for index in range(0, len(lines), MINING_LOCATION_LINES_PER_PAGE)
-    ]
-    return pages or [["No matching locations found."]]
+    pages: list[list[str]] = []
+    page: list[str] = []
+    page_length = 0
+    for line in _mining_location_lines(result):
+        chunks = wrap(line, MINING_LOCATION_PAGE_CHARACTERS, break_on_hyphens=False) or [""]
+        for chunk in chunks:
+            if (
+                len(page) >= MINING_LOCATION_LINES_PER_PAGE
+                or page_length + bool(page) + len(chunk) > MINING_LOCATION_PAGE_CHARACTERS
+            ):
+                pages.append(page)
+                page = []
+                page_length = 0
+            page_length += bool(page) + len(chunk)
+            page.append(chunk)
+    if page:
+        pages.append(page)
+    return pages
 
 
 def _mining_location_page_count(result: MiningLocationResult) -> int:
@@ -11437,7 +11460,7 @@ def _mining_location_page_count(result: MiningLocationResult) -> int:
 def _format_mining_location_page(result: MiningLocationResult, page: int = 1) -> str:
     pages = _mining_location_pages(result)
     page = max(1, min(page, len(pages)))
-    return _limit_lines(pages[page - 1], 1000)
+    return "\n".join(pages[page - 1]).strip()
 
 
 def _format_mining_flags(result: MiningLocationResult) -> str | None:

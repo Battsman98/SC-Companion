@@ -221,6 +221,48 @@ def test_mining_embed_prompts_system_filter_for_long_results() -> None:
     assert "Tip: Use the system selector or optional `system` field to narrow results." in embed.description
 
 
+def test_mining_prioritizes_celestial_locations_without_hiding_later_systems() -> None:
+    pyro_sites = [f"Pyro-Site-{index:03d}" for index in range(102)]
+    stanton_sites = [f"Stanton-Site-{index:03d}" for index in range(50)]
+    result = MiningLocationResult(
+        material_name="Copper",
+        code="COPP",
+        kind=None,
+        refined_sell_price=None,
+        raw_sell_price=None,
+        is_harvestable=False,
+        is_volatile_qt=False,
+        is_volatile_time=False,
+        is_explosive=False,
+        systems=["Pyro", "Stanton", "Nyx"],
+        lagrange_points=[],
+        planets=[],
+        moons=[],
+        points_of_interest=[],
+        source_url="https://uexcorp.space/mining/locations/",
+        source_name="UEX",
+        location_groups=[
+            MiningSystemLocations("Pyro", [], ["Monox"], ["Ignis"], pyro_sites),
+            MiningSystemLocations(
+                "Stanton", ["ARC L3", "ARC L5", "CRU L1", "CRU L2"], ["Hurston"], ["Arial"], stanton_sites,
+            ),
+            MiningSystemLocations("Nyx", [], [], [], ["Nyx-Site-001", "Nyx-Site-002", "Nyx-Site-003", "Nyx-Site-004"]),
+        ],
+    )
+
+    embed = build_mining_embed(result)
+    locations = embed.fields[0].value
+
+    assert _mining_location_page_count(result) == 1
+    assert "View on SC Companion" in embed.description
+    assert "**Pyro**\nPlanets: Monox\nMoons: Ignis" in locations
+    assert "**Stanton**\nPlanets: Hurston\nMoons: Arial" in locations
+    assert "Lagrange Points: ARC L3, ARC L5, CRU L1 (+1 more on the website)" in locations
+    assert "CRU L2" not in locations
+    assert all(site not in locations for site in [*pyro_sites, *stanton_sites])
+    assert "Points of Interest: Nyx-Site-001, Nyx-Site-002, Nyx-Site-003 (+1 more on the website)" in locations
+
+
 def test_mining_result_for_system_keeps_selected_group_only() -> None:
     result = MiningLocationResult(
         material_name="Iron",
