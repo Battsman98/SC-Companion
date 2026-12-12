@@ -1153,7 +1153,7 @@ async function loadMe() {
     if (!currentUser.authenticated) {
       userPanel.innerHTML = `<div class="user-row">
         <span>${currentUser.discord_auth_enabled ? "Not signed in" : "Discord OAuth needs setup"}</span>
-        <a class="button-link" href="/auth/discord/login">Log in with ${currentUser.login_provider === "sc_companion" ? "SC Companion" : "Peep"}</a>
+                <a class="button-link" href="/auth/discord/login">Log in with Discord</a>
         <a class="button-link add-discord-button" href="https://discord.com/oauth2/authorize?client_id=1546598117611405384&amp;scope=bot%20applications.commands&amp;permissions=397821234192" target="_blank" rel="noopener noreferrer">Add SC Companion to Discord</a>
       </div>`;
       outputs.savedShips.innerHTML = stateMessage("Log in with Discord to save ships to your account.");
