@@ -411,6 +411,22 @@ class SQLiteCache:
         )
         connection.execute(
             """
+            CREATE TABLE IF NOT EXISTS discord_command_usage_daily (
+                usage_day TEXT NOT NULL,
+                guild_id INTEGER NOT NULL,
+                category TEXT NOT NULL,
+                command_count INTEGER NOT NULL DEFAULT 0,
+                last_used_at INTEGER NOT NULL,
+                PRIMARY KEY (usage_day, guild_id, category)
+            )
+            """
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_discord_command_usage_day "
+            "ON discord_command_usage_daily(usage_day, category)"
+        )
+        connection.execute(
+            """
             CREATE TABLE IF NOT EXISTS award_guild_settings (
                 guild_id INTEGER PRIMARY KEY,
                 enabled INTEGER NOT NULL DEFAULT 0,
@@ -1053,6 +1069,7 @@ class SQLiteCache:
             ("DELETE FROM global_review_requests WHERE origin_guild_id = ?", (guild_id,)),
             ("DELETE FROM trade_store_listings WHERE guild_id = ?", (guild_id,)),
             ("DELETE FROM guild_setup_leases WHERE guild_id = ?", (guild_id,)),
+            ("DELETE FROM discord_command_usage_daily WHERE guild_id = ?", (guild_id,)),
             ("DELETE FROM cache_entries WHERE cache_key LIKE ? OR cache_key LIKE ?", (guild_prefix, guild_suffix)),
         )
         for statement, parameters in statements:
@@ -1065,6 +1082,70 @@ class SQLiteCache:
         ).fetchone()
         configured = self._connection.execute("SELECT COUNT(*) FROM guild_bot_settings").fetchone()
         return {"active_servers": int(row[0]), "visible_members": int(row[1]), "configured_servers": int(configured[0])}
+
+    async def record_discord_command_usage(self, guild_id: int, category: str) -> None:
+        now = int(time.time())
+        usage_day = datetime.fromtimestamp(now, timezone.utc).date().isoformat()
+        self._connection.execute(
+            "INSERT INTO discord_command_usage_daily "
+            "(usage_day, guild_id, category, command_count, last_used_at) VALUES (?, ?, ?, 1, ?) "
+            "ON CONFLICT(usage_day, guild_id, category) DO UPDATE SET "
+            "command_count = discord_command_usage_daily.command_count + 1, "
+            "last_used_at = excluded.last_used_at",
+            (usage_day, guild_id, category, now),
+        )
+        self._connection.commit()
+
+    async def discord_command_usage_report(self, days: int) -> dict[str, Any]:
+        if days not in {7, 30}:
+            raise ValueError("Usage reports support 7 or 30 days")
+        end_day = datetime.now(timezone.utc).date()
+        start_day = end_day - timedelta(days=days - 1)
+        parameters = (start_day.isoformat(), end_day.isoformat())
+        category_rows = self._connection.execute(
+            "SELECT category, SUM(command_count), MAX(last_used_at) "
+            "FROM discord_command_usage_daily WHERE usage_day BETWEEN ? AND ? "
+            "GROUP BY category ORDER BY SUM(command_count) DESC, category",
+            parameters,
+        ).fetchall()
+        guild_rows = self._connection.execute(
+            "SELECT usage.guild_id, COALESCE(install.guild_name, CAST(usage.guild_id AS TEXT)), "
+            "SUM(usage.command_count), MAX(usage.last_used_at) "
+            "FROM discord_command_usage_daily usage "
+            "LEFT JOIN guild_installations install ON install.guild_id = usage.guild_id "
+            "WHERE usage.usage_day BETWEEN ? AND ? GROUP BY usage.guild_id, install.guild_name "
+            "ORDER BY SUM(usage.command_count) DESC, install.guild_name",
+            parameters,
+        ).fetchall()
+        daily_rows = self._connection.execute(
+            "SELECT usage_day, SUM(command_count) FROM discord_command_usage_daily "
+            "WHERE usage_day BETWEEN ? AND ? GROUP BY usage_day ORDER BY usage_day",
+            parameters,
+        ).fetchall()
+        categories = [
+            {"category": str(row[0]), "count": int(row[1]), "last_used_at": int(row[2])}
+            for row in category_rows
+        ]
+        guilds = [
+            {"guild_id": int(row[0]), "guild_name": str(row[1]), "count": int(row[2]), "last_used_at": int(row[3])}
+            for row in guild_rows
+        ]
+        daily_by_day = {str(row[0]): int(row[1]) for row in daily_rows}
+        daily = [
+            {"date": (start_day + timedelta(days=offset)).isoformat(),
+             "count": daily_by_day.get((start_day + timedelta(days=offset)).isoformat(), 0)}
+            for offset in range(days)
+        ]
+        return {
+            "days": days,
+            "start_date": start_day.isoformat(),
+            "end_date": end_day.isoformat(),
+            "total_commands": sum(item["count"] for item in categories),
+            "active_servers": len(guilds),
+            "categories": categories,
+            "guilds": guilds,
+            "daily": daily,
+        }
 
     async def save_feedback_mirror(self, ticket_key: str, central_thread_id: int,
                                    origin_guild_id: int | None = None, origin_thread_id: int | None = None) -> None:
