@@ -1987,6 +1987,13 @@ async def bot_management_analytics() -> dict[str, int]:
     return await state().cache.guild_installation_stats()
 
 
+@app.get("/api/bot-management/usage", dependencies=[Depends(require_bot_admin)])
+async def bot_management_usage(days: Annotated[int, Query()] = 7) -> dict[str, Any]:
+    if days not in {7, 30}:
+        raise HTTPException(status_code=422, detail="Usage reports support 7 or 30 days.")
+    return await state().cache.discord_command_usage_report(days)
+
+
 @app.get("/api/reviews/pending", dependencies=[Depends(require_bot_admin)])
 async def pending_global_reviews() -> list[dict[str, Any]]:
     global_reviews = [{**item, "queue": "global"} for item in await state().cache.pending_review_requests(100)]

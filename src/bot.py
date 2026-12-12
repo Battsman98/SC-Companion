@@ -678,6 +678,8 @@ class GameAssistCommandTree(app_commands.CommandTree):
                 },
             )
         )
+        if module_key and interaction.guild_id != bot.settings.award_test_guild_id:
+            asyncio.create_task(bot.cache.record_discord_command_usage(interaction.guild_id, module_key))
         return True
 
     async def on_error(self, interaction: discord.Interaction, error: app_commands.AppCommandError) -> None:
