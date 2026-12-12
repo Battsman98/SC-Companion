@@ -4232,3 +4232,33 @@ body.hangar-modal-open {
     transition: none;
   }
 }
+.usage-report-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 1rem;
+  margin-top: 1rem;
+}
+
+.discord-usage-report {
+  border: 1px solid rgba(83, 194, 255, 0.34);
+  border-radius: 12px;
+  padding: 1rem;
+  background: rgba(4, 17, 27, 0.68);
+}
+
+.discord-usage-report h3,
+.discord-usage-report h4 {
+  margin: 0 0 0.6rem;
+}
+
+.discord-usage-report h4 {
+  margin-top: 1rem;
+  color: var(--muted);
+  font-size: 0.78rem;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+
+.usage-report-total {
+  color: var(--muted);
+}

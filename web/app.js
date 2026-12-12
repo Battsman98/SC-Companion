@@ -5050,8 +5050,37 @@ async function loadAudit() {
 
 async function loadBotServiceAnalytics() {
   if (!outputs.botServiceAnalytics) return;
-  const data = await api("/api/bot-management/analytics");
-  outputs.botServiceAnalytics.innerHTML = `<p class="state"><strong>${number(data.active_servers)}</strong> active servers · <strong>${number(data.configured_servers)}</strong> configured · <strong>${number(data.visible_members)}</strong> combined visible members</p>`;
+  const [data, weekly, monthly] = await Promise.all([
+    api("/api/bot-management/analytics"),
+    api("/api/bot-management/usage?days=7"),
+    api("/api/bot-management/usage?days=30"),
+  ]);
+  outputs.botServiceAnalytics.innerHTML = `<p class="state"><strong>${number(data.active_servers)}</strong> active servers · <strong>${number(data.configured_servers)}</strong> configured · <strong>${number(data.visible_members)}</strong> combined visible members</p>
+    <div class="usage-report-grid">${renderDiscordUsageReport(weekly, "Last 7 days")}${renderDiscordUsageReport(monthly, "Last 30 days")}</div>
+    <p class="form-note">Counts include accepted feature commands only. SC Companion does not store command options, message content, or user IDs for this report. Reporting begins with this deployment.</p>`;
+}
+
+const discordUsageLabels = {
+  ship_search: "Ships",
+  mining_tools: "Mining & Industry",
+  blueprints: "Blueprints",
+  missions_wikelo: "Missions & Wikelo",
+  item_locator: "Items & Loot",
+  inventory_search: "Inventory",
+  trade_tools: "Commodities & Trade",
+  timers: "Timers",
+};
+
+function renderDiscordUsageReport(report, title) {
+  const categories = report.categories.length
+    ? report.categories.map((item) => `<div class="visitor-day"><span>${escapeHtml(discordUsageLabels[item.category] || item.category)}</span><strong>${number(item.count)}</strong></div>`).join("")
+    : '<p class="state">No tracked feature commands yet.</p>';
+  const guilds = report.guilds.length
+    ? report.guilds.slice(0, 10).map((item) => `<div class="visitor-day"><span>${escapeHtml(item.guild_name)}</span><strong>${number(item.count)}</strong></div>`).join("")
+    : '<p class="state">No active servers in this period.</p>';
+  return `<section class="discord-usage-report"><h3>${escapeHtml(title)}</h3>
+    <p class="usage-report-total"><strong>${number(report.total_commands)}</strong> feature commands across <strong>${number(report.active_servers)}</strong> servers</p>
+    <h4>Categories</h4>${categories}<h4>Servers</h4>${guilds}</section>`;
 }
 
 async function loadCentralReviews() {
