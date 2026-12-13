@@ -1,12 +1,15 @@
 import logging
 import asyncio
 import io
+import json
 import os
 import re
 import secrets
 import time
 from contextlib import suppress
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
 from textwrap import wrap
 from urllib.parse import urlencode, urlsplit
@@ -37,6 +40,7 @@ from src.reputation import (
 from src.sources.base import (
     BlueprintIngredient,
     BlueprintMission,
+    BlueprintQualityEffect,
     BlueprintResult,
     CommodityMarket,
     CommodityResult,
@@ -5954,9 +5958,8 @@ async def blueprint_command(
 
         if len(results) == 1:
             result = results[0]
-            has_next = _blueprint_mission_page_count(result.missions) > 1
-            kwargs = {
-                "embed": build_blueprint_embed(
+            await interaction.followup.send(
+                embed=build_blueprint_embed(
                     result,
                     lookup_name,
                     category,
@@ -5966,27 +5969,28 @@ async def blueprint_command(
                     mission_page=1,
                     quality_values=quality_values,
                 ),
-                "ephemeral": True,
-            }
-            if has_next:
-                kwargs["view"] = BlueprintDetailView(
+                view=BlueprintDetailView(
                     result,
                     lookup_name,
                     category,
                     lookup_material,
                     mission_type,
                     contractor,
-                    page=1,
                     quality_values=quality_values,
-                )
-            await interaction.followup.send(**kwargs)
+                ),
+                ephemeral=True,
+            )
             return
 
+        embeds = [
+            build_blueprint_embed(result, lookup_name, category, lookup_material, mission_type, contractor, quality_values=quality_values)
+            for result in results
+        ]
+        if sum(len(embed) for embed in embeds) > 6000:
+            embeds = [build_blueprint_selection_embed(results)]
         await interaction.followup.send(
-            embeds=[
-                build_blueprint_embed(result, lookup_name, category, lookup_material, mission_type, contractor, mission_page=1, quality_values=quality_values)
-                for result in results
-            ],
+            embeds=embeds,
+            view=BlueprintSelectView(results, quality_values=quality_values, paginate=False),
             ephemeral=True,
         )
     except Exception:
@@ -6349,13 +6353,52 @@ class BlueprintSelect(discord.ui.Select):
 
     async def callback(self, interaction: discord.Interaction) -> None:
         result = self.results[int(self.values[0])]
-        has_next = _blueprint_mission_page_count(result.missions) > 1
-        kwargs = {"embed": build_blueprint_embed(result, mission_page=1, quality_values=self.quality_values)}
-        if has_next:
-            kwargs["view"] = BlueprintDetailView(result, page=1, quality_values=self.quality_values)
-        else:
-            kwargs["view"] = None
-        await interaction.response.edit_message(**kwargs)
+        await interaction.response.edit_message(
+            embed=build_blueprint_embed(result, quality_values=self.quality_values),
+            view=BlueprintDetailView(result, quality_values=self.quality_values),
+        )
+
+
+async def _blueprint_mining_channel(bot: GameAssistBot, guild: discord.Guild) -> discord.TextChannel | None:
+    configured = await bot.cache.guild_bot_settings(guild.id)
+    if configured is not None:
+        module = normalize_module_settings(configured.get("modules"))["mining_tools"]
+        if not module["enabled"]:
+            return None
+        channel_id = module["channel_id"]
+    elif guild.id == bot.settings.discord_guild_id:
+        channel_id = next(iter(bot.allowed_command_channel_ids("mining")), None)
+    else:
+        return None
+
+    if not channel_id:
+        channel_id = _automatic_module_channel_id(guild, "mining_tools")
+    channel = guild.get_channel(int(channel_id)) if channel_id else None
+    return channel if isinstance(channel, discord.TextChannel) else None
+
+
+async def _blueprint_mining_embeds(bot: GameAssistBot, blueprint: BlueprintResult) -> list[discord.Embed]:
+    summary = discord.Embed(title=f"{blueprint.name} Mining"[:256], color=discord.Color.dark_gold())
+    summary.add_field(
+        name="Required Materials",
+        value=_format_blueprint_ingredients(_blueprint_stat_ingredients(blueprint)),
+        inline=False,
+    )
+    unavailable: list[str] = []
+    reports = [summary]
+    names = dict.fromkeys(ingredient.name.strip() for ingredient in blueprint.ingredients if ingredient.name.strip())
+    for name in names:
+        result = await bot.sources.lookup_mining_material(name, exact=True)
+        if result is None:
+            unavailable.append(name)
+            continue
+        result = await apply_community_mining_locations(bot.cache, result)
+        for page in range(1, _mining_location_page_count(result) + 1):
+            reports.append(build_mining_embed(result, page=page))
+
+    if unavailable:
+        summary.add_field(name="Mining Data Unavailable", value=_limit_lines(unavailable, 1000), inline=False)
+    return reports
 
 
 class BlueprintDetailView(discord.ui.View):
@@ -6380,8 +6423,81 @@ class BlueprintDetailView(discord.ui.View):
         self.page = page
         self.quality_values = quality_values or {}
         self.page_count = _blueprint_mission_page_count(result.missions)
-        self.previous_page.disabled = self.page_count <= 1
-        self.next_page.disabled = self.page_count <= 1
+        self.mining_thread: discord.Thread | None = None
+        self.mining_thread_complete = False
+        self.opening_mining_thread = False
+        if self.page_count <= 1:
+            self.remove_item(self.previous_page)
+            self.remove_item(self.next_page)
+
+    @discord.ui.button(label="Show Material Info", style=discord.ButtonStyle.primary, row=0)
+    async def show_material_info(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        del button
+        bot = interaction.client
+        guild = interaction.guild
+        member = interaction.user
+        if not isinstance(bot, GameAssistBot) or guild is None or not isinstance(member, discord.Member):
+            await interaction.response.send_message("Use this button inside a Discord server.", ephemeral=True)
+            return
+        if self.opening_mining_thread:
+            await interaction.response.send_message("The mining thread is already being prepared.", ephemeral=True)
+            return
+        if self.mining_thread is not None:
+            label = "Open mining thread" if self.mining_thread_complete else "Open partial mining thread"
+            await interaction.response.send_message(f"[{label}]({self.mining_thread.jump_url})", ephemeral=True)
+            return
+
+        allowed, retry_after = bot.command_limiter.allow(str(member.id))
+        if not allowed:
+            await interaction.response.send_message(f"Try again in {retry_after}s.", ephemeral=True)
+            return
+
+        self.opening_mining_thread = True
+        try:
+            await interaction.response.defer(thinking=True, ephemeral=True)
+            channel = await _blueprint_mining_channel(bot, guild)
+            if channel is None:
+                await interaction.followup.send("Ask a server manager to set up a Mining Tools channel first.", ephemeral=True)
+                return
+            member_permissions = channel.permissions_for(member)
+            if not (member_permissions.view_channel and member_permissions.read_message_history):
+                await interaction.followup.send(f"You need access to {channel.mention} to open a mining thread.", ephemeral=True)
+                return
+            bot_permissions = channel.permissions_for(guild.me) if guild.me else None
+            if bot_permissions is None or not (
+                bot_permissions.view_channel and bot_permissions.create_public_threads
+                and bot_permissions.send_messages_in_threads and bot_permissions.embed_links
+            ):
+                await interaction.followup.send(
+                    f"I need permission to create public threads, send messages in threads, and embed links in {channel.mention}.",
+                    ephemeral=True,
+                )
+                return
+
+            embeds = await _blueprint_mining_embeds(bot, self.result)
+            self.mining_thread = await channel.create_thread(
+                name=f"Mining: {self.result.name}"[:100],
+                type=discord.ChannelType.public_thread,
+                auto_archive_duration=60,
+                reason="Blueprint material mining lookup",
+            )
+            for embed in embeds:
+                await self.mining_thread.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+            self.mining_thread_complete = True
+        except Exception:
+            logging.exception("Blueprint mining thread failed")
+            if not interaction.response.is_done():
+                await interaction.response.send_message("Could not open the mining thread. Try again shortly.", ephemeral=True)
+                return
+            if self.mining_thread is not None:
+                message = f"Some mining details could not be posted. [Open partial mining thread]({self.mining_thread.jump_url})"
+            else:
+                message = "Could not open the mining thread. Try again shortly."
+            await interaction.followup.send(message, ephemeral=True)
+            return
+        finally:
+            self.opening_mining_thread = False
+        await interaction.followup.send(f"[Open mining thread]({self.mining_thread.jump_url})", ephemeral=True)
 
     @discord.ui.button(label="Previous Page", style=discord.ButtonStyle.secondary, row=0)
     async def previous_page(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -6398,6 +6514,7 @@ class BlueprintDetailView(discord.ui.View):
             page = self.page_count
         elif page > self.page_count:
             page = 1
+        self.page = page
         await interaction.response.edit_message(
             embed=build_blueprint_embed(
                 self.result,
@@ -6409,16 +6526,7 @@ class BlueprintDetailView(discord.ui.View):
                 mission_page=page,
                 quality_values=self.quality_values,
             ),
-            view=BlueprintDetailView(
-                self.result,
-                self.name,
-                self.category,
-                self.material,
-                self.mission_type,
-                self.contractor,
-                page=page,
-                quality_values=self.quality_values,
-            ),
+            view=self,
         )
 
 
@@ -6433,6 +6541,8 @@ class BlueprintSelectView(discord.ui.View):
         page: int = 1,
         has_next: bool = False,
         quality_values: dict[str, float] | None = None,
+        *,
+        paginate: bool = True,
     ) -> None:
         super().__init__(timeout=300)
         self.category = category
@@ -6443,8 +6553,12 @@ class BlueprintSelectView(discord.ui.View):
         self.has_next = has_next
         self.quality_values = quality_values or {}
         self.add_item(BlueprintSelect(results, self.quality_values))
-        self.previous_page.disabled = page <= 1
-        self.next_page.disabled = not has_next
+        if paginate:
+            self.previous_page.disabled = page <= 1
+            self.next_page.disabled = not has_next
+        else:
+            self.remove_item(self.previous_page)
+            self.remove_item(self.next_page)
 
     @discord.ui.button(label="Previous", style=discord.ButtonStyle.secondary, row=1)
     async def previous_page(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -10354,11 +10468,12 @@ def build_blueprint_embed(
         description="\n".join(line for line in description if line),
         color=discord.Color.dark_gold(),
     )
-    embed.add_field(name="Materials", value=_format_blueprint_ingredients(result.ingredients), inline=False)
+    ingredients = _blueprint_stat_ingredients(result)
+    embed.add_field(name="Materials", value=_format_blueprint_ingredients(ingredients), inline=False)
     if quality_values:
         embed.add_field(
             name="Quality Calculation",
-            value=_format_blueprint_quality_calculation(result.ingredients, quality_values),
+            value=_format_blueprint_quality_calculation(ingredients, quality_values),
             inline=False,
         )
     page_count = _blueprint_mission_page_count(result.missions)
@@ -10847,6 +10962,44 @@ def _format_item_purchase_locations(purchases: list[ItemPurchaseLocation]) -> st
     return _limit_lines(lines, 1000)
 
 
+@lru_cache(maxsize=1)
+def _blueprint_stat_catalog() -> dict:
+    path = Path(__file__).resolve().parents[1] / "data" / "blueprint_quality_effects.json"
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        logging.warning("Blueprint material stat catalog could not be loaded")
+        return {}
+
+
+def _blueprint_stat_ingredients(blueprint: BlueprintResult) -> list[BlueprintIngredient]:
+    if not blueprint.blueprint_id:
+        return blueprint.ingredients
+    catalog = _blueprint_stat_catalog()
+    if catalog.get("catalog_version") != blueprint.version:
+        return blueprint.ingredients
+    rows = catalog["recipes"].get(blueprint.blueprint_id.casefold())
+    if rows is None or len(rows) != len(blueprint.ingredients):
+        return blueprint.ingredients
+
+    ingredients = []
+    for ingredient, row in zip(blueprint.ingredients, rows):
+        if (
+            row is None or ingredient.quality_effects
+            or ingredient.name != row["name"] or ingredient.quantity != row["quantity"]
+        ):
+            ingredients.append(ingredient)
+            continue
+        effects = catalog["profiles"][row["profile"]]
+        ingredients.append(replace(
+            ingredient,
+            slot=ingredient.slot or row["slot"],
+            min_quality=ingredient.min_quality if ingredient.min_quality is not None else row["min_quality"],
+            quality_effects=[BlueprintQualityEffect(**effect) for effect in effects],
+        ))
+    return ingredients
+
+
 def _format_blueprint_ingredients(ingredients: list[BlueprintIngredient]) -> str:
     if not ingredients:
         return "No material data found."
@@ -10855,15 +11008,23 @@ def _format_blueprint_ingredients(ingredients: list[BlueprintIngredient]) -> str
     for ingredient in ingredients:
         quantity = _format_number(ingredient.quantity) if ingredient.quantity is not None else "Unknown"
         unit = ingredient.unit or "SCU"
-        slot = f" ({ingredient.slot.title()})" if ingredient.slot else ""
-        lines.append(f"{ingredient.name}: {quantity} {unit}{slot}")
+        slot = f" ({ingredient.slot})" if ingredient.slot else ""
+        lines.append(f"**{ingredient.name}**: {quantity} {unit}{slot}")
+        ranges_by_stat: dict[str, list[str]] = {}
         for effect in ingredient.quality_effects or []:
-            low = (effect.modifier_at_min - 1) * 100
-            high = (effect.modifier_at_max - 1) * 100
-            lines.append(
-                f"  {effect.stat}: Q{effect.quality_min:g} {low:+g}% -> "
-                f"Q{effect.quality_max:g} {high:+g}%"
-            )
+            ranges = ranges_by_stat.setdefault(effect.stat, [])
+            if effect.effect_type == "additive":
+                delta = f"{effect.modifier_at_min:+g}"
+                if effect.modifier_at_min != effect.modifier_at_max:
+                    delta += f" to {effect.modifier_at_max:+g}"
+                ranges.append(f"Q{effect.quality_min:g}–{effect.quality_max:g} {delta}")
+            elif effect.effect_type != "unquantified":
+                low = (effect.modifier_at_min - 1) * 100
+                high = (effect.modifier_at_max - 1) * 100
+                ranges.append(f"Q{effect.quality_min:g} {low:+g}% → Q{effect.quality_max:g} {high:+g}%")
+        for stat, ranges in ranges_by_stat.items():
+            detail = f" · {' / '.join(ranges)}" if ranges else ""
+            lines.append(f"  ↳ **{stat}**{detail}")
     return _limit_lines(lines, 1000)
 
 
@@ -10907,11 +11068,19 @@ def _format_blueprint_quality_calculation(
             continue
         amount = _format_number(ingredient.quantity) if ingredient.quantity is not None else "Unknown"
         lines.append(f"**{ingredient.name} - {amount} {ingredient.unit or 'SCU'} - Q{quality:g}**")
+        effects_by_stat: dict[str, list[BlueprintQualityEffect]] = {}
         for effect in ingredient.quality_effects or []:
+            if effect.effect_type != "unquantified":
+                effects_by_stat.setdefault(effect.stat, []).append(effect)
+        for effects in effects_by_stat.values():
+            effect = min(effects, key=lambda item: max(item.quality_min - quality, quality - item.quality_max, 0))
             span = effect.quality_max - effect.quality_min
             progress = 1 if span == 0 else max(0, min(1, (quality - effect.quality_min) / span))
             modifier = effect.modifier_at_min + progress * (effect.modifier_at_max - effect.modifier_at_min)
-            lines.append(f"{effect.stat}: x{modifier:.3f} ({(modifier - 1) * 100:+.1f}%)")
+            if effect.effect_type == "additive":
+                lines.append(f"{effect.stat}: {modifier:+g}")
+            else:
+                lines.append(f"{effect.stat}: x{modifier:.3f} ({(modifier - 1) * 100:+.1f}%)")
     return _limit_lines(lines, 1000) if lines else "No entered material names matched this blueprint."
 
 
