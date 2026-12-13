@@ -1,9 +1,12 @@
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, call
+from unittest.mock import AsyncMock, Mock, call, patch
+
+import discord
 
 from src.bot import (
     BlueprintDetailView,
+    GameAssistBot,
     _blueprint_mining_embeds,
     build_blueprint_embed,
     _blueprint_mission_page_count,
@@ -571,5 +574,48 @@ def test_blueprint_material_button_and_mining_report_work_without_missions(tmp_p
         assert summary.fields[1].value == "Titanium\nLindinium"
         assert "3,200" in mining.description
         assert "Hurston" in mining.fields[0].value
+
+    asyncio.run(check())
+
+
+def test_show_material_info_sends_only_private_embeds_and_respects_message_limits() -> None:
+    blueprint = BlueprintResult(
+        name="Helix II Mining Laser",
+        category=None,
+        craft_time_seconds=None,
+        tiers=None,
+        version=None,
+        ingredients=[],
+        missions=[],
+        source_name="",
+        source_url="",
+    )
+    embeds = [discord.Embed(description="x" * 3100) for _ in range(2)]
+    embeds.extend(discord.Embed(title=f"Mining result {index}") for index in range(10))
+
+    async def check() -> None:
+        bot = Mock(spec=GameAssistBot)
+        bot.command_limiter = SimpleNamespace(allow=Mock(return_value=(True, 0)))
+        bot.cache = SimpleNamespace(guild_bot_settings=AsyncMock(return_value=None))
+        interaction = SimpleNamespace(
+            client=bot,
+            guild_id=100,
+            user=SimpleNamespace(id=200),
+            response=SimpleNamespace(defer=AsyncMock()),
+            followup=SimpleNamespace(send=AsyncMock()),
+        )
+        view = BlueprintDetailView(blueprint)
+        with patch("src.bot._blueprint_mining_embeds", new_callable=AsyncMock, return_value=embeds):
+            await view.show_material_info.callback(interaction)
+
+        interaction.response.defer.assert_awaited_once_with(thinking=True, ephemeral=True)
+        batches = []
+        for reply in interaction.followup.send.await_args_list:
+            assert reply.kwargs["ephemeral"] is True
+            batch = reply.kwargs["embeds"]
+            assert 1 <= len(batch) <= 10
+            assert sum(map(len, batch)) <= 6000
+            batches.extend(batch)
+        assert batches == embeds
 
     asyncio.run(check())

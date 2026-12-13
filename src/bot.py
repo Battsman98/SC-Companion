@@ -6359,24 +6359,6 @@ class BlueprintSelect(discord.ui.Select):
         )
 
 
-async def _blueprint_mining_channel(bot: GameAssistBot, guild: discord.Guild) -> discord.TextChannel | None:
-    configured = await bot.cache.guild_bot_settings(guild.id)
-    if configured is not None:
-        module = normalize_module_settings(configured.get("modules"))["mining_tools"]
-        if not module["enabled"]:
-            return None
-        channel_id = module["channel_id"]
-    elif guild.id == bot.settings.discord_guild_id:
-        channel_id = next(iter(bot.allowed_command_channel_ids("mining")), None)
-    else:
-        return None
-
-    if not channel_id:
-        channel_id = _automatic_module_channel_id(guild, "mining_tools")
-    channel = guild.get_channel(int(channel_id)) if channel_id else None
-    return channel if isinstance(channel, discord.TextChannel) else None
-
-
 async def _blueprint_mining_embeds(bot: GameAssistBot, blueprint: BlueprintResult) -> list[discord.Embed]:
     summary = discord.Embed(title=f"{blueprint.name} Mining"[:256], color=discord.Color.dark_gold())
     summary.add_field(
@@ -6423,9 +6405,6 @@ class BlueprintDetailView(discord.ui.View):
         self.page = page
         self.quality_values = quality_values or {}
         self.page_count = _blueprint_mission_page_count(result.missions)
-        self.mining_thread: discord.Thread | None = None
-        self.mining_thread_complete = False
-        self.opening_mining_thread = False
         if self.page_count <= 1:
             self.remove_item(self.previous_page)
             self.remove_item(self.next_page)
@@ -6434,70 +6413,40 @@ class BlueprintDetailView(discord.ui.View):
     async def show_material_info(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         del button
         bot = interaction.client
-        guild = interaction.guild
-        member = interaction.user
-        if not isinstance(bot, GameAssistBot) or guild is None or not isinstance(member, discord.Member):
+        if not isinstance(bot, GameAssistBot) or interaction.guild_id is None:
             await interaction.response.send_message("Use this button inside a Discord server.", ephemeral=True)
             return
-        if self.opening_mining_thread:
-            await interaction.response.send_message("The mining thread is already being prepared.", ephemeral=True)
-            return
-        if self.mining_thread is not None:
-            label = "Open mining thread" if self.mining_thread_complete else "Open partial mining thread"
-            await interaction.response.send_message(f"[{label}]({self.mining_thread.jump_url})", ephemeral=True)
-            return
 
-        allowed, retry_after = bot.command_limiter.allow(str(member.id))
+        allowed, retry_after = bot.command_limiter.allow(str(interaction.user.id))
         if not allowed:
             await interaction.response.send_message(f"Try again in {retry_after}s.", ephemeral=True)
             return
 
-        self.opening_mining_thread = True
+        await interaction.response.defer(thinking=True, ephemeral=True)
         try:
-            await interaction.response.defer(thinking=True, ephemeral=True)
-            channel = await _blueprint_mining_channel(bot, guild)
-            if channel is None:
-                await interaction.followup.send("Ask a server manager to set up a Mining Tools channel first.", ephemeral=True)
-                return
-            member_permissions = channel.permissions_for(member)
-            if not (member_permissions.view_channel and member_permissions.read_message_history):
-                await interaction.followup.send(f"You need access to {channel.mention} to open a mining thread.", ephemeral=True)
-                return
-            bot_permissions = channel.permissions_for(guild.me) if guild.me else None
-            if bot_permissions is None or not (
-                bot_permissions.view_channel and bot_permissions.create_public_threads
-                and bot_permissions.send_messages_in_threads and bot_permissions.embed_links
-            ):
-                await interaction.followup.send(
-                    f"I need permission to create public threads, send messages in threads, and embed links in {channel.mention}.",
-                    ephemeral=True,
-                )
-                return
+            configured = await bot.cache.guild_bot_settings(interaction.guild_id)
+            if configured is not None:
+                modules = normalize_module_settings(configured.get("modules"))
+                if not modules["mining_tools"]["enabled"]:
+                    await interaction.followup.send("Mining Tools is disabled for this server.", ephemeral=True)
+                    return
 
             embeds = await _blueprint_mining_embeds(bot, self.result)
-            self.mining_thread = await channel.create_thread(
-                name=f"Mining: {self.result.name}"[:100],
-                type=discord.ChannelType.public_thread,
-                auto_archive_duration=60,
-                reason="Blueprint material mining lookup",
-            )
+            batch: list[discord.Embed] = []
+            characters = 0
             for embed in embeds:
-                await self.mining_thread.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
-            self.mining_thread_complete = True
+                size = len(embed)
+                if batch and (len(batch) == 10 or characters + size > 6000):
+                    await interaction.followup.send(embeds=batch, ephemeral=True)
+                    batch = []
+                    characters = 0
+                batch.append(embed)
+                characters += size
+            if batch:
+                await interaction.followup.send(embeds=batch, ephemeral=True)
         except Exception:
-            logging.exception("Blueprint mining thread failed")
-            if not interaction.response.is_done():
-                await interaction.response.send_message("Could not open the mining thread. Try again shortly.", ephemeral=True)
-                return
-            if self.mining_thread is not None:
-                message = f"Some mining details could not be posted. [Open partial mining thread]({self.mining_thread.jump_url})"
-            else:
-                message = "Could not open the mining thread. Try again shortly."
-            await interaction.followup.send(message, ephemeral=True)
-            return
-        finally:
-            self.opening_mining_thread = False
-        await interaction.followup.send(f"[Open mining thread]({self.mining_thread.jump_url})", ephemeral=True)
+            logging.exception("Blueprint material info lookup failed")
+            await interaction.followup.send("Could not show the material info. Try again shortly.", ephemeral=True)
 
     @discord.ui.button(label="Previous Page", style=discord.ButtonStyle.secondary, row=0)
     async def previous_page(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
