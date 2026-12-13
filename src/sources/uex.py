@@ -169,8 +169,10 @@ class UEXSource:
         material: str,
         system: str | None = None,
         planet: str | None = None,
+        *,
+        exact: bool = False,
     ) -> MiningLocationResult | None:
-        commodity = await self._find_mining_material(material)
+        commodity = await self._find_mining_material(material, exact=exact)
         if commodity is None:
             return None
 
@@ -504,12 +506,16 @@ class UEXSource:
             key=lambda row: (self._mining_material_base_name(row).lower(), self._mining_material_priority(row)),
         )
 
-    async def _find_mining_material(self, query: str) -> dict | None:
-        normalized_query = self._mining_material_alias(self._normalize(self._strip_code_suffix(query).replace("(ore)", "")))
+    async def _find_mining_material(self, query: str, *, exact: bool = False) -> dict | None:
+        if exact:
+            name = re.sub(r"\s*\((?:ore|raw)\)$", "", query.strip(), flags=re.IGNORECASE)
+        else:
+            name = self._strip_code_suffix(query).replace("(ore)", "")
+        normalized_query = self._mining_material_alias(self._normalize(name))
         if not normalized_query:
             return None
 
-        signature = self._mining_signature_value(query)
+        signature = None if exact else self._mining_signature_value(query)
         if signature is not None:
             match = await self._find_mining_material_by_signature(signature)
             if match is not None:
@@ -522,6 +528,8 @@ class UEXSource:
         for material in materials:
             if self._normalize(material.get("code")) == normalized_query:
                 return material
+        if exact:
+            return None
         for material in materials:
             if normalized_query in self._normalize(self._mining_material_base_name(material)):
                 return material
@@ -1539,6 +1547,7 @@ class UEXSource:
         return {
             "quantanium": "quantainium",
             "quantanium raw": "quantainium",
+            "pressurized ice": "ice",
         }.get(normalized_query, normalized_query)
 
     def _mining_signature_value(self, value: object) -> int | None:

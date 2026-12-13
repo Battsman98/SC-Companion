@@ -1,6 +1,11 @@
 import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, call
 
 from src.bot import (
+    BlueprintDetailView,
+    _blueprint_mining_embeds,
+    build_blueprint_embed,
     _blueprint_mission_page_count,
     _blueprint_result_label,
     _exact_choice_match,
@@ -483,3 +488,88 @@ def test_blueprint_result_label_includes_component_size() -> None:
 def test_exact_choice_match_requires_full_normalized_match() -> None:
     assert _exact_choice_match("iron", ["Iron"]) == "Iron"
     assert _exact_choice_match("iron", ["Chiron Arms"]) is None
+
+
+def test_blueprint_search_shows_the_stat_each_cooler_material_changes() -> None:
+    blueprint = BlueprintResult(
+        name="Glacier",
+        category="Cooler",
+        craft_time_seconds=660,
+        tiers=1,
+        version="SC-ALPHA-4.10.2-12913470",
+        ingredients=[
+            BlueprintIngredient("Stileron", 0.16, "SCU", None),
+            BlueprintIngredient("Pressurized Ice", 0.16, "SCU", None),
+            BlueprintIngredient("Borase", 0.1, "SCU", None),
+        ],
+        missions=[],
+        source_name="",
+        source_url="",
+        blueprint_id="bp_craft_cool_aegs_s01_glacier_scitem",
+    )
+
+    embed = build_blueprint_embed(blueprint, quality_values={"*": 750})
+    materials, calculation = [field.value for field in embed.fields[:2]]
+    assert "**Stileron**: 0.16 SCU (Shell)\n  ↳ **Integrity**" in materials
+    assert "**Borase**: 0.10 SCU (Pump Impeller)\n  ↳ **Coolant Rating**" in materials
+    assert calculation.count("Coolant Rating:") == 2
+
+
+def test_blueprint_material_button_and_mining_report_work_without_missions(tmp_path) -> None:
+    blueprint = BlueprintResult(
+        name="NDB-30 Repeater",
+        category=None,
+        craft_time_seconds=1680,
+        tiers=1,
+        version="SC-ALPHA-4.10.2-12913470",
+        ingredients=[
+            BlueprintIngredient("Titanium", 1.16, "SCU", None),
+            BlueprintIngredient("Gold", 0.4, "SCU", None),
+            BlueprintIngredient("Lindinium", 0.23, "SCU", None),
+        ],
+        missions=[],
+        source_name="",
+        source_url="",
+        blueprint_id="bp_craft_mxox_neutronrepeater_s3",
+    )
+    gold = MiningLocationResult(
+        material_name="Gold",
+        code="GOLD",
+        kind="Metal",
+        refined_sell_price=None,
+        raw_sell_price=None,
+        is_harvestable=False,
+        is_volatile_qt=False,
+        is_volatile_time=False,
+        is_explosive=False,
+        systems=["Stanton"],
+        lagrange_points=[],
+        planets=["Hurston"],
+        moons=[],
+        points_of_interest=[],
+        source_url="https://uexcorp.space/",
+        source_name="UEX",
+        rock_signatures=[3200],
+    )
+
+    async def check() -> None:
+        lookup = AsyncMock(side_effect=[None, gold, None])
+        cache = await SQLiteCache.create(str(tmp_path / "blueprint-mining.db"))
+        bot = SimpleNamespace(sources=SimpleNamespace(lookup_mining_material=lookup), cache=cache)
+        try:
+            view = BlueprintDetailView(blueprint)
+            assert [item.label for item in view.children] == ["Show Material Info"]
+            summary, mining = await _blueprint_mining_embeds(bot, blueprint)
+        finally:
+            await cache.close()
+
+        assert lookup.await_args_list == [
+            call("Titanium", exact=True), call("Gold", exact=True), call("Lindinium", exact=True),
+        ]
+        assert "**Titanium**: 1.16 SCU (Reinforced Frame)\n  ↳ **Integrity**" in summary.fields[0].value
+        assert "**Gold**: 0.40 SCU (Wiring)\n  ↳ **Impact Force**" in summary.fields[0].value
+        assert summary.fields[1].value == "Titanium\nLindinium"
+        assert "3,200" in mining.description
+        assert "Hurston" in mining.fields[0].value
+
+    asyncio.run(check())
