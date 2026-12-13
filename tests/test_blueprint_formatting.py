@@ -25,6 +25,7 @@ from src.bot import (
     _mining_result_for_system,
     _format_rock_signatures,
     build_mining_embed,
+    mining_command,
 )
 from src.cache import SQLiteCache
 from src.sources.base import (
@@ -578,7 +579,7 @@ def test_blueprint_material_button_and_mining_report_work_without_missions(tmp_p
     asyncio.run(check())
 
 
-def test_show_material_info_sends_only_private_embeds_and_respects_message_limits() -> None:
+def test_blueprint_and_mining_both_send_private_embeds_within_message_limits() -> None:
     blueprint = BlueprintResult(
         name="Helix II Mining Laser",
         category=None,
@@ -596,26 +597,40 @@ def test_show_material_info_sends_only_private_embeds_and_respects_message_limit
     async def check() -> None:
         bot = Mock(spec=GameAssistBot)
         bot.command_limiter = SimpleNamespace(allow=Mock(return_value=(True, 0)))
-        bot.cache = SimpleNamespace(guild_bot_settings=AsyncMock(return_value=None))
-        interaction = SimpleNamespace(
+        bot.cache = SimpleNamespace(guild_bot_settings=AsyncMock(return_value={
+            "modules": {"mining_tools": {"enabled": True, "channel_id": 300}},
+        }))
+        bot.sources = SimpleNamespace(lookup_blueprints=AsyncMock(return_value=[blueprint]))
+        blueprint_interaction = SimpleNamespace(
             client=bot,
             guild_id=100,
+            channel_id=250,
             user=SimpleNamespace(id=200),
             response=SimpleNamespace(defer=AsyncMock()),
             followup=SimpleNamespace(send=AsyncMock()),
         )
+        mining_interaction = SimpleNamespace(
+            client=bot,
+            channel_id=300,
+            response=SimpleNamespace(defer=AsyncMock()),
+            followup=SimpleNamespace(send=AsyncMock()),
+        )
         view = BlueprintDetailView(blueprint)
-        with patch("src.bot._blueprint_mining_embeds", new_callable=AsyncMock, return_value=embeds):
-            await view.show_material_info.callback(interaction)
+        with patch("src.bot._blueprint_mining_embeds", new_callable=AsyncMock, return_value=embeds) as report:
+            await view.show_material_info.callback(blueprint_interaction)
+            await mining_command.callback(mining_interaction, blueprint=blueprint.name)
 
-        interaction.response.defer.assert_awaited_once_with(thinking=True, ephemeral=True)
-        batches = []
-        for reply in interaction.followup.send.await_args_list:
-            assert reply.kwargs["ephemeral"] is True
-            batch = reply.kwargs["embeds"]
-            assert 1 <= len(batch) <= 10
-            assert sum(map(len, batch)) <= 6000
-            batches.extend(batch)
-        assert batches == embeds
+        assert report.await_args_list == [call(bot, blueprint), call(bot, blueprint)]
+        bot.sources.lookup_blueprints.assert_awaited_once_with(query=blueprint.name, limit=25)
+        for interaction in (blueprint_interaction, mining_interaction):
+            interaction.response.defer.assert_awaited_once_with(thinking=True, ephemeral=True)
+            batches = []
+            for reply in interaction.followup.send.await_args_list:
+                assert reply.kwargs["ephemeral"] is True
+                batch = reply.kwargs["embeds"]
+                assert 1 <= len(batch) <= 10
+                assert sum(map(len, batch)) <= 6000
+                batches.extend(batch)
+            assert batches == embeds
 
     asyncio.run(check())
