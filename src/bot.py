@@ -5428,24 +5428,46 @@ async def commodity_system_autocomplete(
     return [app_commands.Choice(name=system, value=system) for system in matches[:25]]
 
 
-@app_commands.command(name="mining", description="Find where to mine Star Citizen materials.")
+@app_commands.command(name="mining", description="Find mining locations for a material or blueprint.")
 @app_commands.describe(
-    material="Required material name, code, or rock signature (for example, 6400).",
-    system="Optional star system filter.",
-    planet="Optional planet, moon, lagrange point, or location filter.",
+    material="Material name, code, or rock signature (for example, 6400).",
+    system="Optional star system filter for a material.",
+    planet="Optional planet, moon, lagrange point, or location filter for a material.",
+    blueprint="Show mining info for all materials in this blueprint.",
 )
 async def mining_command(
     interaction: discord.Interaction,
-    material: str,
+    material: str | None = None,
     system: str | None = None,
     planet: str | None = None,
+    blueprint: str | None = None,
 ) -> None:
     bot = interaction.client
     if not isinstance(bot, GameAssistBot):
         await interaction.response.send_message("Bot is not fully initialized.", ephemeral=True)
         return
 
+    material = (material or "").strip()
+    blueprint = (blueprint or "").strip()
+    if not (material or blueprint) or (blueprint and (material or system or planet)):
+        await interaction.response.send_message(
+            "Enter either a material (with optional filters) or a blueprint.", ephemeral=True,
+        )
+        return
+
     await interaction.response.defer(thinking=True, ephemeral=True)
+    if blueprint:
+        results = await bot.sources.lookup_blueprints(query=blueprint, limit=25)
+        name = _normalize_choice(blueprint)
+        recipe = next((entry for entry in results if _normalize_choice(entry.name) == name), None)
+        if recipe is None:
+            await interaction.followup.send(
+                "Choose a blueprint from the autocomplete suggestions to see its materials.", ephemeral=True,
+            )
+            return
+        await _send_blueprint_mining_report(interaction, bot, recipe)
+        return
+
     result: MiningLocationResult | None = None
     terms = _mining_multi_search_terms(material)
     if len(terms) == 1 and not _has_mining_multi_separator(material):
@@ -6001,6 +6023,7 @@ async def blueprint_command(
         )
 
 
+@mining_command.autocomplete("blueprint")
 @blueprint_command.autocomplete("name")
 async def blueprint_name_autocomplete(
     interaction: discord.Interaction,
@@ -6383,6 +6406,24 @@ async def _blueprint_mining_embeds(bot: GameAssistBot, blueprint: BlueprintResul
     return reports
 
 
+async def _send_blueprint_mining_report(
+    interaction: discord.Interaction, bot: GameAssistBot, blueprint: BlueprintResult,
+) -> None:
+    embeds = await _blueprint_mining_embeds(bot, blueprint)
+    batch: list[discord.Embed] = []
+    characters = 0
+    for embed in embeds:
+        size = len(embed)
+        if batch and (len(batch) == 10 or characters + size > 6000):
+            await interaction.followup.send(embeds=batch, ephemeral=True)
+            batch = []
+            characters = 0
+        batch.append(embed)
+        characters += size
+    if batch:
+        await interaction.followup.send(embeds=batch, ephemeral=True)
+
+
 class BlueprintDetailView(discord.ui.View):
     def __init__(
         self,
@@ -6431,19 +6472,7 @@ class BlueprintDetailView(discord.ui.View):
                     await interaction.followup.send("Mining Tools is disabled for this server.", ephemeral=True)
                     return
 
-            embeds = await _blueprint_mining_embeds(bot, self.result)
-            batch: list[discord.Embed] = []
-            characters = 0
-            for embed in embeds:
-                size = len(embed)
-                if batch and (len(batch) == 10 or characters + size > 6000):
-                    await interaction.followup.send(embeds=batch, ephemeral=True)
-                    batch = []
-                    characters = 0
-                batch.append(embed)
-                characters += size
-            if batch:
-                await interaction.followup.send(embeds=batch, ephemeral=True)
+            await _send_blueprint_mining_report(interaction, bot, self.result)
         except Exception:
             logging.exception("Blueprint material info lookup failed")
             await interaction.followup.send("Could not show the material info. Try again shortly.", ephemeral=True)
