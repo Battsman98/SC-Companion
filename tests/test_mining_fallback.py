@@ -14,6 +14,20 @@ def fallback_source() -> UEXSource:
     return source
 
 
+def test_exact_mining_lookup_rejects_partial_names_but_accepts_ore_and_aliases() -> None:
+    source = UEXSource.__new__(UEXSource)
+    gold = {"name": "Gold (Ore)", "code": "GOLD"}
+    quantainium = {"name": "Quantainium (Ore)", "code": "QUAN"}
+    ice = {"name": "Ice", "code": "ICEW"}
+    source._get_mining_materials = AsyncMock(return_value=[gold, quantainium, ice])
+
+    assert asyncio.run(source._find_mining_material("Gol")) == gold
+    assert asyncio.run(source._find_mining_material("Gol", exact=True)) is None
+    assert asyncio.run(source._find_mining_material("Gold (Raw)", exact=True)) == gold
+    assert asyncio.run(source._find_mining_material("Quantanium", exact=True)) == quantainium
+    assert asyncio.run(source._find_mining_material("Pressurized Ice", exact=True)) == ice
+
+
 def test_mining_lookup_uses_bundled_fallback_when_live_locations_fail() -> None:
     result = asyncio.run(fallback_source().lookup_mining_material("gold"))
 
