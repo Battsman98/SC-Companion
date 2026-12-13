@@ -155,6 +155,7 @@ class BlueprintResult:
     source_name: str
     source_url: str
     component_size: str | None = None
+    blueprint_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -312,6 +313,8 @@ class GameInfoSource(Protocol):
         material: str,
         system: str | None = None,
         planet: str | None = None,
+        *,
+        exact: bool = False,
     ) -> MiningLocationResult | None:
         ...
 

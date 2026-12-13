@@ -195,12 +195,17 @@ class SourceRegistry:
         material: str,
         system: str | None = None,
         planet: str | None = None,
+        *,
+        exact: bool = False,
     ) -> MiningLocationResult | None:
         for source in self._sources:
             lookup = getattr(source, "lookup_mining_material", None)
             if lookup is None:
                 continue
-            result = await lookup(material, system, planet)
+            if exact:
+                result = await lookup(material, system, planet, exact=True)
+            else:
+                result = await lookup(material, system, planet)
             if result is not None:
                 return result
         return None

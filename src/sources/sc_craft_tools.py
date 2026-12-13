@@ -418,6 +418,7 @@ class SCCraftToolsSource:
             source_name=self.name,
             source_url="",
             component_size=self._component_size(raw_category),
+            blueprint_id=self._string_or_none(row.get("blueprint_id")),
         )
 
     def _parse_ingredients(self, value: object) -> list[BlueprintIngredient]:
