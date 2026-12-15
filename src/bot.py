@@ -6,6 +6,7 @@ import os
 import re
 import secrets
 import time
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -688,6 +689,15 @@ class GameAssistCommandTree(app_commands.CommandTree):
 
     async def on_error(self, interaction: discord.Interaction, error: app_commands.AppCommandError) -> None:
         original = getattr(error, "original", error)
+        if isinstance(original, discord.HTTPException) and original.status == 429:
+            headers = original.response.headers
+            logging.warning(
+                "Discord rate limited /%s (Retry-After: %s, CF-Ray: %s)",
+                _interaction_command_name(interaction),
+                headers.get("Retry-After", "unavailable"),
+                headers.get("CF-Ray", "unavailable"),
+            )
+            return
         logging.error(
             "Application command failed: %s",
             _interaction_command_name(interaction),
@@ -1016,6 +1026,8 @@ class GameAssistBot(commands.Bot):
         self.changelog_channels: dict[str, int] = {}
         self._exec_status_task: asyncio.Task | None = None
         self._cz_timers_task: asyncio.Task | None = None
+        self._timer_refresh_lock = asyncio.Lock()
+        self._timer_retry_at = 0.0
         self._hub_recovery_task: asyncio.Task | None = None
         self._item_catalog_task: asyncio.Task | None = None
         self._website_deployment_task: asyncio.Task | None = None
@@ -4835,16 +4847,41 @@ class GameAssistBot(commands.Bot):
             except Exception:
                 logging.warning("Could not refresh Executive Hangar timer in guild %s", guild.id)
 
-    async def _sync_exec_status_channel(self, channel_id: int, embed: discord.Embed) -> None:
-        try:
-            channel = await self.fetch_channel(channel_id)
-        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-            logging.warning("Could not access Executive Hangar status channel %s", channel_id)
-            return
-        if not isinstance(channel, discord.abc.Messageable) or not hasattr(channel, "fetch_message"):
-            logging.warning("Executive Hangar status channel %s is not messageable", channel_id)
-            return
+    async def _sync_timer_channel(
+        self,
+        channel_id: int,
+        embed: discord.Embed,
+        update: Callable[[discord.abc.Messageable, int, discord.Embed], Awaitable[None]],
+    ) -> None:
+        async with self._timer_refresh_lock:
+            if time.monotonic() < self._timer_retry_at:
+                return
+            try:
+                channel = self.get_channel(channel_id) or await self.fetch_channel(channel_id)
+                if not isinstance(channel, discord.abc.Messageable) or not hasattr(channel, "fetch_message"):
+                    logging.warning("Timer channel %s is not messageable", channel_id)
+                    return
+                await update(channel, channel_id, embed)
+            except discord.HTTPException as error:
+                if error.status != 429:
+                    logging.warning(
+                        "Could not refresh timer channel %s (HTTP %s, Discord code %s)",
+                        channel_id, error.status, error.code,
+                    )
+                    return
+                retry_after = _discord_retry_delay(error)
+                self._timer_retry_at = time.monotonic() + retry_after
+                logging.warning(
+                    "Discord rate limited timer channel %s. Pausing timer refreshes for %.1fs (CF-Ray: %s)",
+                    channel_id, retry_after, error.response.headers.get("CF-Ray", "unavailable"),
+                )
 
+    async def _sync_exec_status_channel(self, channel_id: int, embed: discord.Embed) -> None:
+        await self._sync_timer_channel(channel_id, embed, self._update_exec_status_panel)
+
+    async def _update_exec_status_panel(
+        self, channel: discord.abc.Messageable, channel_id: int, embed: discord.Embed,
+    ) -> None:
         cache_key = f"discord:exec-status-message:{channel_id}"
         message_id = await self.cache.get(cache_key)
 
@@ -4853,33 +4890,47 @@ class GameAssistBot(commands.Bot):
                 message = await channel.fetch_message(message_id)
                 if not _message_embed_matches(message, embed) or message.content:
                     await message.edit(content=None, embed=embed)
-                await self.delete_recent_duplicate_embed_messages(channel, "Executive Hangar Clock", message.id)
+                await self.delete_recent_duplicate_embed_messages(
+                    channel, "Executive Hangar Clock", message.id, raise_on_rate_limit=True,
+                )
                 logging.info("Updated Executive Hangar status message %s", message_id)
                 return
-            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            except discord.HTTPException as error:
+                if error.status == 429:
+                    raise
                 logging.info("Could not update previous Executive Hangar status message; searching for an existing one")
 
-        existing_message = await self.find_recent_embed_message(channel, "Executive Hangar Clock")
+        existing_message = await self.find_recent_embed_message(
+            channel, "Executive Hangar Clock", raise_on_rate_limit=True,
+        )
         if existing_message is not None:
             try:
                 if not _message_embed_matches(existing_message, embed) or existing_message.content:
                     await existing_message.edit(content=None, embed=embed)
                 await self.cache.set(cache_key, existing_message.id, 315360000)
-                await self.delete_recent_duplicate_embed_messages(channel, "Executive Hangar Clock", existing_message.id)
+                await self.delete_recent_duplicate_embed_messages(
+                    channel, "Executive Hangar Clock", existing_message.id, raise_on_rate_limit=True,
+                )
                 logging.info("Reused Executive Hangar status message %s", existing_message.id)
                 return
-            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            except discord.HTTPException as error:
+                if error.status == 429:
+                    raise
                 logging.info("Could not reuse existing Executive Hangar status message; creating a new one")
 
         message = await channel.send(embed=embed)
         await self.cache.set(cache_key, message.id, 315360000)
-        await self.delete_recent_duplicate_embed_messages(channel, "Executive Hangar Clock", message.id)
+        await self.delete_recent_duplicate_embed_messages(
+            channel, "Executive Hangar Clock", message.id, raise_on_rate_limit=True,
+        )
         logging.info("Created Executive Hangar status message %s", message.id)
 
     async def find_recent_embed_message(
         self,
         channel: discord.abc.Messageable,
         title: str,
+        *,
+        raise_on_rate_limit: bool = False,
     ) -> discord.Message | None:
         if not hasattr(channel, "history"):
             return None
@@ -4890,7 +4941,9 @@ class GameAssistBot(commands.Bot):
                     continue
                 if any(embed.title == title for embed in message.embeds):
                     return message
-        except (discord.Forbidden, discord.HTTPException):
+        except discord.HTTPException as error:
+            if raise_on_rate_limit and error.status == 429:
+                raise
             return None
 
         return None
@@ -4928,6 +4981,8 @@ class GameAssistBot(commands.Bot):
         title: str,
         keep_message_id: int,
         limit: int = 50,
+        *,
+        raise_on_rate_limit: bool = False,
     ) -> None:
         if not hasattr(channel, "history"):
             return
@@ -4942,9 +4997,13 @@ class GameAssistBot(commands.Bot):
                     try:
                         await message.delete()
                         logging.info("Deleted duplicate %s message %s", title, message.id)
-                    except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                    except discord.HTTPException as error:
+                        if raise_on_rate_limit and error.status == 429:
+                            raise
                         logging.info("Could not delete duplicate %s message %s", title, message.id)
-        except (discord.Forbidden, discord.HTTPException):
+        except discord.HTTPException as error:
+            if raise_on_rate_limit and error.status == 429:
+                raise
             logging.info("Could not scan for duplicate %s messages", title)
 
     async def sync_cz_timers_message(self) -> None:
@@ -4963,15 +5022,11 @@ class GameAssistBot(commands.Bot):
                 await self.sync_guild_timer_dashboard(guild)
 
     async def _sync_cz_timers_channel(self, channel_id: int, embed: discord.Embed) -> None:
-        try:
-            channel = await self.fetch_channel(channel_id)
-        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-            logging.warning("Could not access CZ timers channel %s", channel_id)
-            return
-        if not isinstance(channel, discord.abc.Messageable) or not hasattr(channel, "fetch_message"):
-            logging.warning("CZ timers channel %s is not messageable", channel_id)
-            return
+        await self._sync_timer_channel(channel_id, embed, self._update_cz_timer_panel)
 
+    async def _update_cz_timer_panel(
+        self, channel: discord.abc.Messageable, channel_id: int, embed: discord.Embed,
+    ) -> None:
         view = CZTimerDashboardView()
         cache_key = f"discord:cz-timers-message:{channel_id}"
         message_id = await self.cache.get(cache_key)
@@ -4984,12 +5039,18 @@ class GameAssistBot(commands.Bot):
                 else:
                     await message.edit(view=view)
                 logging.info("Updated CZ timers dashboard message %s", message_id)
-                await self.delete_recent_duplicate_embed_messages(channel, "Contested Zone Timers", message.id)
+                await self.delete_recent_duplicate_embed_messages(
+                    channel, "Contested Zone Timers", message.id, raise_on_rate_limit=True,
+                )
                 return
-            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            except discord.HTTPException as error:
+                if error.status == 429:
+                    raise
                 logging.info("Could not update previous CZ timers dashboard; scanning for an existing one")
 
-        existing_message = await self.find_recent_embed_message(channel, "Contested Zone Timers")
+        existing_message = await self.find_recent_embed_message(
+            channel, "Contested Zone Timers", raise_on_rate_limit=True,
+        )
         if existing_message is not None:
             if not _message_embed_matches(existing_message, embed) or existing_message.content:
                 await existing_message.edit(content=None, embed=embed, view=view)
@@ -5002,7 +5063,9 @@ class GameAssistBot(commands.Bot):
 
         message = await channel.send(embed=embed, view=view)
         await self.cache.set(cache_key, message.id, 315360000)
-        await self.delete_recent_duplicate_embed_messages(channel, "Contested Zone Timers", message.id)
+        await self.delete_recent_duplicate_embed_messages(
+            channel, "Contested Zone Timers", message.id, raise_on_rate_limit=True,
+        )
         logging.info("Created CZ timers dashboard message %s", message.id)
 
     async def sync_visitor_command_examples(self) -> None:
@@ -11776,14 +11839,34 @@ def configure_logging() -> None:
     install_secret_redaction()
 
 
+def _discord_retry_delay(error: discord.HTTPException) -> float:
+    try:
+        return max(1.0, float(error.response.headers.get("Retry-After", "")))
+    except ValueError:
+        return 10 * 60
+
+
 async def main() -> None:
     configure_logging()
     settings = Settings.from_env()
-    cache = await SQLiteCache.create(settings.database_path)
-    sources = await build_default_registry(settings, cache)
-
-    async with GameAssistBot(settings, cache, sources) as bot:
-        await bot.start(settings.discord_token)
+    while True:
+        cache = await SQLiteCache.create(settings.database_path)
+        sources = await build_default_registry(settings, cache)
+        async with GameAssistBot(settings, cache, sources) as bot:
+            try:
+                await bot.login(settings.discord_token)
+            except discord.HTTPException as error:
+                if error.status != 429:
+                    raise
+                retry_after = _discord_retry_delay(error)
+                logging.warning(
+                    "Discord rate limited bot startup. Retrying in %.1fs (CF-Ray: %s)",
+                    retry_after, error.response.headers.get("CF-Ray", "unavailable"),
+                )
+            else:
+                await bot.connect()
+                return
+        await asyncio.sleep(retry_after)
 
 
 if __name__ == "__main__":
