@@ -1,7 +1,31 @@
+import json
 from pathlib import Path
+import re
+import shutil
+import subprocess
 
 
 WEB_DIR = Path(__file__).resolve().parents[1] / "web"
+
+
+def _home_image_pool() -> list[dict[str, str]]:
+    manifest = (WEB_DIR / "home-images.js").read_text(encoding="utf-8")
+    return json.loads(manifest.split("window.homeImagePool = ", 1)[1].rsplit(";", 1)[0])
+
+
+def _javascript_function(source: str, name: str) -> str:
+    start = source.index(f"function {name}(")
+    return source[start:source.index("\n}", start) + 2]
+
+
+def _run_node(code: str) -> None:
+    node = shutil.which("node")
+    assert node, "Node.js is required for frontend behavioral tests"
+    subprocess.run([node, "-e", code], check=True, cwd=WEB_DIR.parent)
+
+
+def _assert_versioned_app_script(html: str) -> None:
+    assert re.search(r'<script src="/assets/app\.js\?v=[^"\s]+" defer></script>', html)
 
 
 def test_home_page_uses_companion_branding_and_guidance() -> None:
@@ -89,29 +113,55 @@ def test_home_page_rotates_official_responsive_fankit_wallpapers() -> None:
 
     assert 'class="home-background"' in html
     assert 'src="/assets/media/home/made-by-community.png"' in html
-    assert '"25", "29", "30", "32", "34", "36"' in javascript
+    pool = _home_image_pool()
+    assert html.index('src="/assets/home-images.js?') < html.index('src="/assets/app.js?')
+    assert "window.homeImagePool" in javascript
+    assert "background[homeBackgroundSize()] || background.wide" in javascript
+    for image in pool:
+        assert image.get("wide")
+        assert all((WEB_DIR / "media" / "home" / path).is_file() for path in image.values())
     assert html.index('class="overview-options"') < html.index('class="home-background"')
     assert 'return "mobile"' in javascript
     assert 'return "tablet"' in javascript
     assert 'return "wide"' in javascript
     assert "prefers-reduced-motion: reduce" in javascript
     for image_id in ("25", "29", "30", "32", "34", "36"):
-        for size in ("wide", "tablet", "mobile"):
-            assert (WEB_DIR / "media" / "home" / f"sc-{image_id}-{size}.jpg").is_file()
+        assert {size: f"sc-{image_id}-{size}.jpg" for size in ("wide", "tablet", "mobile")} in pool
+    wide_images = {image["wide"] for image in pool}
     for image_id in (1, 4, 5, 6, 7, 8, 9):
-        assert (WEB_DIR / "media" / "home" / f"user-{image_id:02}.webp").is_file()
+        assert f"user-{image_id:02}.webp" in wide_images
     for image_id in range(1, 8):
-        assert (WEB_DIR / "media" / "home" / f"gallery-{image_id:02}.webp").is_file()
+        assert f"gallery-{image_id:02}.webp" in wide_images
 
 
-def test_home_page_uses_twenty_curated_images_and_compact_navigation() -> None:
+def test_home_page_selects_ten_daily_images_and_compact_navigation() -> None:
     html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
     javascript = (WEB_DIR / "app.js").read_text(encoding="utf-8")
     css = (WEB_DIR / "styles.css").read_text(encoding="utf-8")
 
-    background_block = javascript.split("const homeBackgrounds = [", 1)[1].split("];", 1)[0]
-    assert background_block.count('"') // 2 == 20
-    assert len([line for line in html.splitlines() if "data-home-slide=" in line]) == 20
+    pool = _home_image_pool()
+    assert len(pool) > 10
+    assert len({image["wide"] for image in pool}) == len(pool)
+    assert re.findall(r'data-home-slide="(\d+)"', html) == [str(index) for index in range(10)]
+    assert "selectHomeBackgrounds(homeImagePool, day)" in _javascript_function(javascript, "refreshHomeDay")
+    _run_node(
+        'const assert = require("node:assert/strict");\n'
+        + _javascript_function(javascript, "homeDayKey") + "\n"
+        + _javascript_function(javascript, "selectHomeBackgrounds") + "\n"
+        + "const pool = " + json.dumps(pool) + ";\n"
+        + """
+const original = JSON.stringify(pool);
+const first = selectHomeBackgrounds(pool, "2026-12-19");
+assert.equal(first.length, 10);
+assert.equal(new Set(first.map(image => image.wide)).size, 10);
+assert.ok(first.every(image => pool.includes(image)));
+assert.deepEqual(first, selectHomeBackgrounds(pool, "2026-12-19"));
+assert.notDeepEqual(first, selectHomeBackgrounds(pool, "2026-12-20"));
+assert.equal(JSON.stringify(pool), original);
+assert.equal(homeDayKey(Date.UTC(2026, 11, 19, 9, 59)), "2026-12-18");
+assert.equal(homeDayKey(Date.UTC(2026, 11, 19, 10, 0)), "2026-12-19");
+"""
+    )
     assert ".app-shell.overview-mode .tabs" in css
     assert ".app-shell.overview-mode .overview-options" in css
     assert "aspect-ratio: 16 / 7;" in css
@@ -192,7 +242,7 @@ def test_mission_and_blueprint_results_do_not_display_game_file_source() -> None
 
     assert '["Source"' not in blueprint_renderer
     assert '["Source"' not in mission_renderer
-    assert "20260917-reputation-save-v1" in (WEB_DIR / "index.html").read_text(encoding="utf-8")
+    _assert_versioned_app_script((WEB_DIR / "index.html").read_text(encoding="utf-8"))
 
 
 def test_blueprint_missions_link_to_mission_search() -> None:
@@ -357,7 +407,7 @@ def test_trade_route_form_has_six_fields_and_discord_style_results() -> None:
     assert '<option value="false">Flexible</option>' in html
     assert 'class="trade-route-fields"' in html
     assert "grid-template-columns: repeat(3, minmax(0, 1fr));" in css
-    assert "20260917-reputation-save-v1" in html
+    _assert_versioned_app_script(html)
     assert "Estimated Loop Profit" in javascript
     assert "Estimated Ending Cash" in javascript
     assert "Starting Point" in javascript
@@ -439,8 +489,19 @@ def test_rsi_hangar_import_shows_page_scan_progress() -> None:
     assert 'role="progressbar"' in javascript
     assert 'direction === "from-game-assist-rsi-progress"' in javascript
     assert ".rsi-import-progress-track" in css
-    assert "rsi-connector-extension-v0.4.9.zip" in javascript
-    assert "rsi-connector-extension-firefox-v0.4.9.zip" in javascript
+    release = json.loads((WEB_DIR / "rsi-connector-release.json").read_text(encoding="utf-8"))
+    assert re.fullmatch(r"\d+(?:\.\d+){1,3}", release["version"])
+    assert release["chrome"] == f"/assets/rsi-connector-extension-v{release['version']}.zip"
+    assert release["firefox"] == f"/assets/rsi-connector-extension-firefox-v{release['version']}.zip"
+    for browser in ("chrome", "firefox"):
+        assert (WEB_DIR / Path(release[browser]).name).is_file()
+    assert 'release.chrome !== `/assets/rsi-connector-extension-v${release.version}.zip`' in javascript
+    assert 'release.firefox !== `/assets/rsi-connector-extension-firefox-v${release.version}.zip`' in javascript
+    assert "link.href = release[link.dataset.rsiDownload]" in javascript
+    assert 'href="/assets/rsi-connector-extension-latest.zip"' in javascript
+    assert 'href="/assets/rsi-connector-extension-firefox-latest.zip"' in javascript
+    assert (WEB_DIR / "rsi-connector-extension-latest.zip").is_file()
+    assert (WEB_DIR / "rsi-connector-extension-firefox-latest.zip").is_file()
     assert "Download for Chrome" in javascript
     assert "Download for Edge" in javascript
     assert "Download for Firefox" in javascript
@@ -506,7 +567,7 @@ def test_form_controls_receive_persistent_labels_above_their_blocks() -> None:
     assert 'id="inventoryImportType"' in (WEB_DIR / "index.html").read_text(encoding="utf-8")
     assert 'params.set("default_item_type", itemType)' in javascript
     assert 'default_item_type: document.querySelector("#inventoryImportType")?.value || null' in javascript
-    assert "reputation-save-v1" in (WEB_DIR / "index.html").read_text(encoding="utf-8")
+    _assert_versioned_app_script(html)
     assert "inventoryTypeOptions(category, validCurrent" in javascript
 
 
@@ -530,22 +591,69 @@ def test_live_inventory_scanner_retries_missed_reads_without_collapsing_adjacent
 def test_live_inventory_scanner_keeps_fast_calibration_and_places_confirmed_results_last() -> None:
     javascript = (WEB_DIR / "app.js").read_text(encoding="utf-8")
 
-    assert "inventoryScannerHistory.slice(0, 100)" in javascript
-    assert 'entry.status !== "accepted"' in javascript
-    assert 'entry.status === "accepted"' in javascript
-    assert "orderedHistory.map" in javascript
+    history_renderer = _javascript_function(javascript, "renderInventoryScanProgress")
+    assert 'entry.status !== "accepted"' in history_renderer
+    assert 'entry.status === "accepted"' in history_renderer
+    assert "orderedHistory.map" in history_renderer
+    assert "inventoryScannerHistory.slice(" not in javascript
     assert "inventoryScannerEmptyReadStreak >= 8" in javascript
     assert "requestTitleBox = inventoryScannerTitleBox" in javascript
     assert 'requestTitleBox = "0,0,1,1"' not in javascript
-    assert 'addInventoryScannerHistory(payload, countedScannerItems, options.captureToken || "")' in javascript
-    assert "inventoryScannerPendingReview.samples < 2" in javascript
-    assert "inventoryScannerReviewEntriesMatch(entry, stableEntry, false)" in javascript
-    assert "inventoryScannerReviewEntriesMatch(inventoryScannerPendingReview.entry, reviewEntry, true)" in javascript
-    assert "inventoryScannerTextSimilarity(left?.text, right?.text) >= 0.72" in javascript
+    assert 'addInventoryScannerHistory(payload, countedScannerItems, options.historyToken || options.captureToken || "")' in javascript
+    assert "captureToken: capture.tileToken || capture.contextHash" in javascript
+    assert "historyToken: capture.captureToken" in javascript
+    assert "betterInventoryScannerReview(existing, reviewEntry)" in javascript
     assert 'text: reviewText' in javascript
     assert '"Unread tooltip"' not in javascript
     assert "titleBox: capture.requestTitleBox" in javascript
     assert "payload.calibration?.title_box && options.titleBox === undefined" in javascript
+
+
+def test_scanner_history_keeps_all_results_and_merges_repeated_review_frames() -> None:
+    javascript = (WEB_DIR / "app.js").read_text(encoding="utf-8")
+    functions = (
+        "inventoryImportKey", "normalizeInventoryMergeKey", "escapeHtml",
+        "escapeAttribute", "firstInventoryOcrLine", "betterInventoryScannerReview",
+        "addInventoryScannerHistory", "renderInventoryScanProgress",
+    )
+    _run_node(
+        'const assert = require("node:assert/strict");\n'
+        + "\n".join(_javascript_function(javascript, name) for name in functions)
+        + """
+let inventoryScannerHistory = [];
+const inventoryScannerStream = null;
+const inventoryScannerStopping = false;
+const inventoryScannerQueue = [];
+const inventoryScannerInFlight = 0;
+const inventoryScannerDrainTotal = 0;
+const inventoryScannerDrainCompleted = 0;
+const inventoryScannerSessionCompleted = 0;
+const inventoryScannerProcessingStartedAt = 0;
+const inventoryScannerLastTiming = null;
+const inventoryScannerFailedCaptures = [];
+const inventoryScannerQueueFullCount = 0;
+
+for (let index = 0; index < 125; index++) {
+  addInventoryScannerHistory({items: [{name: `Accepted item ${index}`, location: "Station"}]});
+}
+const low = {items: [], diagnostics: {candidates: [
+  {text: "Needs review", matches: [{name: "First suggestion", score: 0.3}]}
+]}};
+const high = {items: [], diagnostics: {candidates: [
+  {text: "Needs review", matches: [{name: "Better suggestion", score: 0.9}]}
+]}};
+addInventoryScannerHistory(low, [], "capture-1");
+addInventoryScannerHistory(high, [], "capture-1");
+assert.equal(inventoryScannerHistory.length, 126);
+assert.equal(inventoryScannerHistory[0].suggestedName, "Better suggestion");
+assert.equal(inventoryScannerHistory.filter(entry => entry.status === "accepted").length, 125);
+const rendered = renderInventoryScanProgress();
+assert.equal((rendered.match(/<li class="accepted">/g) || []).length, 125);
+assert.equal((rendered.match(/<li class="review">/g) || []).length, 1);
+assert.ok(rendered.indexOf("Needs review") < rendered.indexOf("Accepted item 124"));
+assert.ok(rendered.includes("125 found / 1 needs review"));
+"""
+    )
 
 
 def test_window_share_auto_starts_scanning_and_stop_ignores_late_results() -> None:
@@ -742,8 +850,13 @@ def test_manual_inventory_entry_uses_hybrid_catalog_autocomplete() -> None:
     assert "suggestion.item_type" in javascript
     assert "suggestion.item_size" in javascript
     assert "renderSuggestionMenu()" in javascript
-    assert "setupInventorySearchEnterKey()" in javascript
-    assert "form.requestSubmit()" in javascript
+    assert "setupInventorySearch();" in javascript
+    search_setup = _javascript_function(javascript, "setupInventorySearch")
+    assert 'form[data-action="inventorySearch"]' in search_setup
+    assert 'addEventListener("keydown"' in search_setup
+    assert 'event.key !== "Enter"' in search_setup
+    assert "event.preventDefault()" in search_setup
+    assert "form.requestSubmit()" in search_setup
     assert 'placeholder="Select a category first" required disabled' in html
     assert 'data-placeholder="Select category first (required)" required' in html
     assert "Select a category before searching the game catalog." in javascript
@@ -762,7 +875,7 @@ def test_scanner_review_rows_use_compact_inventory_density() -> None:
     assert 'class="import-scu-field"><span>SCU</span>' in javascript
     assert 'class="import-notes-field"><span>Scanner notes</span>' in javascript
     assert 'class="import-review-list"' in javascript
-    assert "<h3>Scanned Items</h3>" in javascript
+    assert "<h3>Scanned Items (${items.length})</h3>" in javascript
     assert "existing.item_type = item.item_type || existing.item_type" in javascript
     assert ".inventory-import-row {" in css
     assert ".import-review-list {" in css
@@ -850,10 +963,22 @@ def test_station_inventory_is_compact_at_partial_desktop_widths() -> None:
     css = (WEB_DIR / "styles.css").read_text(encoding="utf-8")
     javascript = (WEB_DIR / "app.js").read_text(encoding="utf-8")
 
-    assert "20260917-reputation-save-v1" in html
+    _assert_versioned_app_script(html)
     assert "@media (min-width: 761px) and (max-width: 1200px)" in css
     assert "grid-template-columns: repeat(12, minmax(0, 1fr))" in css
-    assert "grid-template-columns: minmax(180px, 4fr)" in css
+    compact_rules = css.split("@media (min-width: 761px) and (max-width: 1200px)", 1)[1].split("@media", 1)[0]
+    primary_columns = re.search(
+        r"\.inventory-card-primary\s*\{\s*grid-template-columns:\s*([^;]+);",
+        compact_rules,
+    )
+    assert primary_columns
+    assert len(re.findall(r"minmax\(0,\s*[\d.]+fr\)", primary_columns.group(1))) == 5
+    assert re.search(
+        r"\.inventory-card-secondary\s*\{\s*grid-template-columns:\s*repeat\(3, minmax\(0, 1fr\)\);",
+        compact_rules,
+    )
+    assert 'class="inventory-card-main inventory-card-primary"' in javascript
+    assert 'class="inventory-card-main inventory-card-secondary"' in javascript
     assert "min-height: 34px" in css
     assert "min-height: 52px" in css
     assert 'class="inventory-size-field"' in javascript

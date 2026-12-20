@@ -1,9 +1,11 @@
 import asyncio
+import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
 import psycopg
+import pytest
 
 from src import bot as bot_module
 from src.cache import PUBLIC_DISCORD_SETUP_CHANNEL, SQLiteCache
@@ -128,10 +130,55 @@ def test_postgres_listener_subscribes_before_draining_and_handles_a_setup_event(
         _apply_public_setup_request=apply,
     )
 
-    asyncio.run(GameAssistBot._public_setup_request_loop(instance))
+    # PostgreSQL LISTEN requires a selector loop on Windows. The default
+    # Windows Proactor loop deliberately takes the polling fallback instead.
+    with asyncio.Runner(loop_factory=asyncio.SelectorEventLoop) as runner:
+        runner.run(GameAssistBot._public_setup_request_loop(instance))
 
     assert calls == [f"LISTEN {PUBLIC_DISCORD_SETUP_CHANNEL}", "drain", 42]
     assert connect.await_args.kwargs["autocommit"] is True
+
+
+def test_public_setup_loop_polls_without_postgres(monkeypatch):
+    sleep = AsyncMock()
+    monkeypatch.setattr(bot_module.asyncio, "sleep", sleep)
+    connect = AsyncMock()
+    monkeypatch.setattr(psycopg.AsyncConnection, "connect", connect)
+    instance = SimpleNamespace(
+        settings=SimpleNamespace(database_path=":memory:"),
+        is_closed=MagicMock(side_effect=[False, True]),
+        wait_until_ready=AsyncMock(),
+        _drain_public_setup_requests=AsyncMock(),
+        _apply_public_setup_request=AsyncMock(),
+    )
+
+    asyncio.run(GameAssistBot._public_setup_request_loop(instance))
+
+    instance._drain_public_setup_requests.assert_awaited_once()
+    sleep.assert_awaited_once_with(5)
+    connect.assert_not_awaited()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Proactor loop only")
+def test_public_setup_loop_polls_postgres_on_windows_proactor(monkeypatch):
+    sleep = AsyncMock()
+    monkeypatch.setattr(bot_module.asyncio, "sleep", sleep)
+    connect = AsyncMock()
+    monkeypatch.setattr(psycopg.AsyncConnection, "connect", connect)
+    instance = SimpleNamespace(
+        settings=SimpleNamespace(database_path="postgresql://setup-test"),
+        is_closed=MagicMock(side_effect=[False, True]),
+        wait_until_ready=AsyncMock(),
+        _drain_public_setup_requests=AsyncMock(),
+        _apply_public_setup_request=AsyncMock(),
+    )
+
+    with asyncio.Runner(loop_factory=asyncio.ProactorEventLoop) as runner:
+        runner.run(GameAssistBot._public_setup_request_loop(instance))
+
+    instance._drain_public_setup_requests.assert_awaited_once()
+    sleep.assert_awaited_once_with(5)
+    connect.assert_not_awaited()
 
 
 def test_newer_website_setup_remains_pending_when_an_older_request_finishes(tmp_path):
