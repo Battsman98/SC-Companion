@@ -74,7 +74,10 @@ try {
     foreach ($catalog in $candidate.catalogs.PSObject.Properties) {
         Write-Host ("{0}: {1} records ({2})" -f $catalog.Name, $catalog.Value.count, $catalog.Value.version)
     }
-    Invoke-Checked $pythonPath -m pytest -q
+    # Isolate pytest from the shared Windows pytest-of-<user> directory.
+    # Each update worktree is unique; pytest owns only this run's scratch path.
+    $pytestBaseTemp = Join-Path $worktree ".pytest-tmp"
+    Invoke-Checked $pythonPath -m pytest -q --basetemp $pytestBaseTemp
     if ($ValidateOnly) {
         Write-Host "Validation passed: $version. No data pushed or deployed." -ForegroundColor Green
         # Keep the candidate on disk for review; no Git changes outside this worktree.
