@@ -199,3 +199,48 @@ def test_game_catalog_status_reports_mixed_versions(tmp_path):
     payloads["wikelo_missions_snapshot.json"]["source"]["version"] = "TEST"
     (tmp_path / "wikelo_missions_snapshot.json").write_text(json.dumps(payloads["wikelo_missions_snapshot.json"]), encoding="utf-8")
     assert game_data_catalog_status(tmp_path)["state"] == "ready"
+
+
+def test_nested_value_range_wrappers_and_unquantified_stat():
+    import xml.etree.ElementTree as ET
+    root = ET.fromstring("""
+      <CraftingRecipe><CraftingCost_Select><context>
+        <CraftingGameplayPropertyModifierCommon gameplayPropertyRecord="unknown">
+          <valueRanges><valueRanges /></valueRanges>
+        </CraftingGameplayPropertyModifierCommon>
+        <CraftingGameplayPropertyModifierCommon gameplayPropertyRecord="known">
+          <valueRanges><valueRanges>
+            <CraftingGameplayPropertyModifierValueRange_Linear
+              startQuality="0" endQuality="1000" modifierAtStart="0.9" modifierAtEnd="1.1"/>
+          </valueRanges></valueRanges>
+        </CraftingGameplayPropertyModifierCommon>
+      </context><options><CraftingCost_Resource resource="test"/></options>
+      </CraftingCost_Select></CraftingRecipe>
+    """)
+    _, effects = importer.crafting_ingredient_details(next(root.iter("CraftingCost_Resource")),
+        importer.parent_map(root), {"unknown": "Unspecified", "known": "Specified"}, {})
+    assert effects == [
+        {"stat": "Unspecified", "quality_min": 0, "quality_max": 1000,
+         "modifier_at_min": 0, "modifier_at_max": 0, "effect_type": "unquantified"},
+        {"stat": "Specified", "quality_min": 0, "quality_max": 1000,
+         "modifier_at_min": 0.9, "modifier_at_max": 1.1, "effect_type": "multiplicative"},
+    ]
+
+
+def test_unknown_range_leaf_is_rejected():
+    import xml.etree.ElementTree as ET
+    root = ET.fromstring("""
+      <CraftingRecipe><CraftingCost_Select><context>
+        <CraftingGameplayPropertyModifierCommon gameplayPropertyRecord="test">
+          <valueRanges><valueRanges><UnknownNewCurve /></valueRanges></valueRanges>
+        </CraftingGameplayPropertyModifierCommon>
+      </context><options><CraftingCost_Resource resource="test"/></options>
+      </CraftingCost_Select></CraftingRecipe>
+    """)
+    try:
+        importer.crafting_ingredient_details(next(root.iter("CraftingCost_Resource")),
+            importer.parent_map(root), {"test": "Test"}, {})
+    except ValueError as error:
+        assert "UnknownNewCurve" in str(error)
+    else:
+        raise AssertionError("Unknown numeric curve was silently ignored")

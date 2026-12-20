@@ -294,6 +294,27 @@ def crafting_properties(records: Path, loc: dict[str, str]) -> dict[str, str]:
     return properties
 
 
+def modifier_value_ranges(element: ET.Element) -> Iterator[ET.Element]:
+    """Flatten DataForge list wrappers, retaining unknown leaf types for validation.
+
+    The converter emits both ordinary valueRanges lists and nested empty
+    valueRanges entries for absent values. An empty list means that the stat
+    has no numeric curve; it does not mean a zero multiplier.
+    """
+    for child in element:
+        if child.tag == "valueRanges":
+            # Do not discard unexpected payloads masquerading as list wrappers.
+            null_values = {"", "0", "null", ZERO_UUID}
+            if any(key != "value" or value.lower() not in null_values
+                   for key, value in child.attrib.items()):
+                raise ValueError(f"Unsupported crafting range list attributes: {child.attrib}")
+            if (child.text or "").strip().lower() not in null_values:
+                raise ValueError("Unsupported text in crafting range list")
+            yield from modifier_value_ranges(child)
+        else:
+            yield child
+
+
 def crafting_ingredient_details(
     elem: ET.Element,
     parents: dict[ET.Element, ET.Element],
@@ -319,7 +340,17 @@ def crafting_ingredient_details(
             stat = properties.get(ref)
             if stat is None:
                 raise ValueError(f"Unresolved crafting property: {ref}")
-            for value_range in modifier.findall("./valueRanges/*"):
+            value_ranges = list(modifier_value_ranges(modifier))
+            # Only the range list belongs to this modifier. Do not traverse
+            # arbitrary children; surface unexpected types rather than guess.
+            if not value_ranges:
+                effects.append({
+                    "stat": stat,
+                    "quality_min": 0, "quality_max": 1000,
+                    "modifier_at_min": 0, "modifier_at_max": 0,
+                    "effect_type": "unquantified",
+                })
+            for value_range in value_ranges:
                 if value_range.tag == "CraftingGameplayPropertyModifierValueRange_Linear":
                     effect_type = "multiplicative"
                     start, end = "modifierAtStart", "modifierAtEnd"
@@ -327,7 +358,7 @@ def crafting_ingredient_details(
                     effect_type = "additive"
                     start, end = "additiveModifierAtStart", "additiveModifierAtEnd"
                 else:
-                    raise ValueError(f"Unsupported crafting value range: {value_range.tag}")
+                    raise ValueError(f"Unsupported crafting value range: {value_range.tag} {value_range.attrib}")
                 values = [number(value_range.get(attr)) for attr in (
                     "startQuality", "endQuality", start, end
                 )]
@@ -379,13 +410,14 @@ def write_snapshot(path: Path, payload: dict) -> None:
 
 def parse_blueprints(records: Path, loc: dict[str, str], version: str) -> tuple[list[dict], dict[str, dict]]:
     bp_dir = records / "crafting" / "blueprints" / "crafting"
-    names = build_reference_names(records, loc)
     properties = crafting_properties(records, loc)
-    parsed: list[tuple[Path, ET.Element, str | None, set[str]]] = []
+    parsed: list[tuple[Path, ET.Element, str | None, list[tuple[ET.Element, str | None, list[dict]]]]] = []
     material_refs: set[str] = set()
+    schema_errors: dict[str, list[str]] = defaultdict(list)
     for path in tracked(sorted(xml_files(bp_dir)), "Reading blueprint files"):
         root = root_of(path)
         if root is None:
+            schema_errors["Unreadable blueprint XML"].append(path.name)
             continue
         entity_ref = next(
             (elem.get("entityClass") for elem in root.iter() if elem.tag == "CraftingProcess_Creation"),
@@ -399,12 +431,30 @@ def parse_blueprints(records: Path, loc: dict[str, str], version: str) -> tuple[
         refs.discard(None)
         refs.discard(ZERO_UUID)
         material_refs.update(refs)
-        parsed.append((path, root, entity_ref, refs))
+        parents = parent_map(root)
+        ingredient_details = []
+        for elem in root.iter():
+            if elem.tag not in {"CraftingCost_Resource", "CraftingCost_Item"}:
+                continue
+            try:
+                slot, effects = crafting_ingredient_details(elem, parents, properties, loc)
+            except ValueError as error:
+                schema_errors[str(error)].append(path.name)
+                continue
+            ingredient_details.append((elem, slot, effects))
+        parsed.append((path, root, entity_ref, ingredient_details))
 
+    if schema_errors:
+        summary = "\n".join(
+            f"{error}: {len(set(paths))} blueprint(s); examples: {', '.join(sorted(set(paths))[:3])}"
+            for error, paths in sorted(schema_errors.items())
+        )
+        raise ValueError(f"Blueprint schema validation failed before material resolution:\n{summary}")
+    names = build_reference_names(records, loc)
     materials = resolve_material_names(records, material_refs, loc, names)
     items: list[dict] = []
     by_record: dict[str, dict] = {}
-    for index, (path, root, entity_ref, _) in enumerate(tracked(parsed, "Building blueprint recipes"), 1):
+    for index, (path, root, entity_ref, ingredient_details) in enumerate(tracked(parsed, "Building blueprint recipes"), 1):
         blueprint_ref = root.get("__ref")
         name = names.get(entity_ref or "") or localized(
             next((elem.get("blueprintName") for elem in root.iter() if elem.get("blueprintName")), None),
@@ -424,13 +474,9 @@ def parse_blueprints(records: Path, loc: dict[str, str], version: str) -> tuple[
                 + int(time_elem.get("seconds", "0"))
             )
         ingredients = []
-        parents = parent_map(root)
-        for elem in root.iter():
-            if elem.tag not in {"CraftingCost_Resource", "CraftingCost_Item"}:
-                continue
+        for elem, slot, effects in ingredient_details:
             ref = elem.get("resource") or elem.get("entityClass")
             quantity_elem = next((child for child in elem.iter() if child.get("standardCargoUnits") is not None), None)
-            slot, effects = crafting_ingredient_details(elem, parents, properties, loc)
             is_item = elem.tag == "CraftingCost_Item"
             ingredients.append({
                 "slot": slot,
