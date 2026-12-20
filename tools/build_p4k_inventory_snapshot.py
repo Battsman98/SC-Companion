@@ -10,26 +10,18 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from scripts.update_game_data_from_p4k import parse_localization, root_of, version_label  # noqa: E402
+from scripts.update_game_data_from_p4k import parse_localization, root_of, version_label, write_snapshot  # noqa: E402
 
 DEFAULT_EXTRACTED = (
     Path.home() / "AppData" / "Local" / "StarCitizenCompanion" / "inventory-comparison-dataforge"
 )
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Build the deployable inventory catalog from Data.p4k extraction.")
-    parser.add_argument("--extracted", type=Path, default=DEFAULT_EXTRACTED)
-    parser.add_argument("--game-dir", type=Path, default=Path(r"C:\StarCitizen\LIVE"))
-    parser.add_argument("--output", type=Path, default=ROOT / "data" / "p4k_inventory_snapshot.json")
-    args = parser.parse_args()
-
-    localization = parse_localization(args.extracted / "Localization" / "english" / "global.ini")
-    records = args.extracted / "libs" / "foundry" / "records" / "entities" / "scitem"
+def build_inventory_snapshot(records: Path, localization: dict[str, str], version: str, p4_change: str | int | None) -> dict:
     grouped: dict[str, dict[str, object]] = {}
     aliases: dict[str, set[str]] = defaultdict(set)
     excluded = re.compile(r"(?:placeholder|test string|loc_(?:empty|placeholder|uninitialized))", re.I)
-    for path in records.rglob("*.xml"):
+    for path in sorted((records / "entities" / "scitem").rglob("*.xml")):
         root = root_of(path)
         if root is None:
             continue
@@ -59,13 +51,26 @@ def main() -> int:
     payload = {
         "source": {
             "kind": "local_data_p4k",
-            "version": version_label(args.game_dir),
-            "p4_change": json.loads((args.game_dir / "build_manifest.id").read_text(encoding="utf-8"))["Data"].get("RequestedP4ChangeNum"),
+            "version": version,
+            "p4_change": p4_change,
         },
         "items": sorted(grouped.values(), key=lambda item: str(item["name"]).casefold()),
     }
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    return payload
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Build the deployable inventory catalog from Data.p4k extraction.")
+    parser.add_argument("--extracted", type=Path, default=DEFAULT_EXTRACTED)
+    parser.add_argument("--game-dir", type=Path, default=Path(r"C:\StarCitizen\LIVE"))
+    parser.add_argument("--output", type=Path, default=ROOT / "data" / "p4k_inventory_snapshot.json")
+    args = parser.parse_args()
+
+    localization = parse_localization(args.extracted / "Localization" / "english" / "global.ini")
+    records = args.extracted / "libs" / "foundry" / "records"
+    build = json.loads((args.game_dir / "build_manifest.id").read_text(encoding="utf-8"))["Data"]
+    payload = build_inventory_snapshot(records, localization, version_label(args.game_dir), build.get("RequestedP4ChangeNum"))
+    write_snapshot(args.output, payload)
     print(f"Wrote {len(payload['items']):,} unique P4K inventory names to {args.output}")
     return 0
 

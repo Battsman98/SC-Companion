@@ -458,7 +458,7 @@ class SCCraftToolsSource:
                 stat=stat,
                 quality_min=values[0], quality_max=values[1],
                 modifier_at_min=values[2], modifier_at_max=values[3],
-                effect_type=self._string_or_none(row.get("type")),
+                effect_type=self._string_or_none(row.get("effect_type") or row.get("type")),
             ))
         return effects
 

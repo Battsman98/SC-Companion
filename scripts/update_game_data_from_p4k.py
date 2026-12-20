@@ -37,6 +37,17 @@ def run(command: list[str], cwd: Path, timeout: int) -> None:
         print(result.stdout.strip().splitlines()[-1])
 
 
+
+def cache_fingerprint(game_dir: Path) -> str:
+    """Invalidate the cache if the archive or build manifest changes."""
+    stats = (game_dir / "Data.p4k").stat()
+    manifest = game_dir / "build_manifest.id"
+    return json.dumps({
+        "size": stats.st_size,
+        "mtime_ns": stats.st_mtime_ns,
+        "build": manifest.read_text(encoding="utf-8") if manifest.is_file() else None,
+    }, sort_keys=True)
+
 def extract_game_data(game_dir: Path, tools_dir: Path, cache_dir: Path, force: bool) -> tuple[Path, Path]:
     p4k = game_dir / "Data.p4k"
     unp4k = tools_dir / "unp4k.exe"
@@ -53,7 +64,7 @@ def extract_game_data(game_dir: Path, tools_dir: Path, cache_dir: Path, force: b
         and stamp.exists()
         and records.exists()
         and english_ini.exists()
-        and stamp.read_text(encoding="utf-8").strip() == str(p4k.stat().st_size)
+        and stamp.read_text(encoding="utf-8").strip() == cache_fingerprint(game_dir)
     )
     if fresh:
         print("Using the existing local extraction cache.")
@@ -83,7 +94,7 @@ def extract_game_data(game_dir: Path, tools_dir: Path, cache_dir: Path, force: b
     cache_dir.mkdir(parents=True)
     shutil.move(str(staging / "Data" / "libs"), str(cache_dir / "libs"))
     shutil.move(str(staged_localization), str(cache_dir / "Localization"))
-    stamp.write_text(str(p4k.stat().st_size), encoding="utf-8")
+    stamp.write_text(cache_fingerprint(game_dir), encoding="utf-8")
     shutil.rmtree(staging)
     return cache_dir / "libs" / "foundry" / "records", cache_dir / "Localization" / "english" / "global.ini"
 
@@ -265,12 +276,106 @@ def version_label(game_dir: Path) -> str:
         return f"LOCAL-{int((game_dir / 'Data.p4k').stat().st_mtime)}"
 
 
+
+def crafting_properties(records: Path, loc: dict[str, str]) -> dict[str, str]:
+    properties = {}
+    for path in xml_files(records / "crafting" / "craftedproperties"):
+        root = root_of(path)
+        if root is not None and root.get("__ref"):
+            label = localized(root.get("propertyName"), loc)
+            if label and label.casefold() != (root.get("propertyName") or "").lstrip("@").casefold():
+                properties[root.get("__ref")] = label
+            else:
+                # A missing localization is visibly a property identifier, not a guessed stat.
+                properties[root.get("__ref")] = root.tag.split(".", 1)[-1]
+    return properties
+
+
+def crafting_ingredient_details(
+    elem: ET.Element,
+    parents: dict[ET.Element, ET.Element],
+    properties: dict[str, str],
+    loc: dict[str, str],
+) -> tuple[str | None, list[dict]]:
+    """Read the selected cost's enclosing slot and quality modifier context.
+
+    Only inspect each owner's direct context, never sibling options.
+    """
+    slot = None
+    effects = []
+    current = elem
+    while True:
+        if slot is None:
+            name = current.find("nameInfo")
+            if name is not None:
+                slot = localized(name.get("displayName"), loc)
+                if not slot or slot.startswith("crafting_ui_"):
+                    slot = (name.get("debugName") or "").replace("_", " ").title() or None
+        for modifier in current.findall("./context//CraftingGameplayPropertyModifierCommon"):
+            ref = modifier.get("gameplayPropertyRecord", "")
+            stat = properties.get(ref)
+            if stat is None:
+                raise ValueError(f"Unresolved crafting property: {ref}")
+            for value_range in modifier.findall("./valueRanges/*"):
+                if value_range.tag != "CraftingGameplayPropertyModifierValueRange_Linear":
+                    # Do not approximate unknown range types as linear.
+                    raise ValueError(f"Unsupported crafting value range: {value_range.tag}")
+                values = [number(value_range.get(attr)) for attr in (
+                    "startQuality", "endQuality", "modifierAtStart", "modifierAtEnd"
+                )]
+                if any(value is None for value in values):
+                    raise ValueError(f"Incomplete crafting quality range for {stat}")
+                effects.append(dict(zip(
+                    ("quality_min", "quality_max", "modifier_at_min", "modifier_at_max"), values
+                ), stat=stat, effect_type="additive" if stat.casefold() == "power pips" else "multiplicative"))
+        if current not in parents:
+            break
+        current = parents[current]
+        if current.tag == "CraftingRecipe":
+            break
+    return slot, effects
+
+
+def build_quality_catalog(items: list[dict], version: str) -> dict:
+    """Build the legacy bot lookup from this exact extraction's ingredients."""
+    profiles, recipes = [], {}
+    profile_ids = {}
+    for item in sorted(items, key=lambda row: row["blueprint_id"].casefold()):
+        rows = []
+        for ingredient in item["ingredients"]:
+            effects = ingredient.get("quality_effects", [])
+            if not effects:
+                rows.append(None)
+                continue
+            key = json.dumps(effects, sort_keys=True)
+            if key not in profile_ids:
+                profile_ids[key] = len(profiles)
+                profiles.append(effects)
+            rows.append({
+                "name": ingredient["name"], "quantity": ingredient["quantity_scu"],
+                "slot": ingredient.get("slot"), "min_quality": ingredient["options"][0].get("min_quality"),
+                "profile": profile_ids[key],
+            })
+        if any(row is not None for row in rows):
+            recipes[item["blueprint_id"].casefold()] = rows
+    if not recipes:
+        raise ValueError("No blueprint quality modifiers were extracted; refusing to replace the catalog.")
+    return {"catalog_version": version, "sources": ["local_data_p4k"], "profiles": profiles, "recipes": recipes}
+
+
+def write_snapshot(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    temporary.replace(path)
+
 def parse_blueprints(records: Path, loc: dict[str, str], version: str) -> tuple[list[dict], dict[str, dict]]:
     bp_dir = records / "crafting" / "blueprints" / "crafting"
     names = build_reference_names(records, loc)
+    properties = crafting_properties(records, loc)
     parsed: list[tuple[Path, ET.Element, str | None, set[str]]] = []
     material_refs: set[str] = set()
-    for path in tracked(xml_files(bp_dir), "Reading blueprint files"):
+    for path in tracked(sorted(xml_files(bp_dir)), "Reading blueprint files"):
         root = root_of(path)
         if root is None:
             continue
@@ -311,16 +416,20 @@ def parse_blueprints(records: Path, loc: dict[str, str], version: str) -> tuple[
                 + int(time_elem.get("seconds", "0"))
             )
         ingredients = []
+        parents = parent_map(root)
         for elem in root.iter():
             if elem.tag not in {"CraftingCost_Resource", "CraftingCost_Item"}:
                 continue
             ref = elem.get("resource") or elem.get("entityClass")
             quantity_elem = next((child for child in elem.iter() if child.get("standardCargoUnits") is not None), None)
+            slot, effects = crafting_ingredient_details(elem, parents, properties, loc)
+            is_item = elem.tag == "CraftingCost_Item"
             ingredients.append({
-                "slot": None,
+                "slot": slot,
                 "name": materials.get(ref or "", names.get(ref or "", "Unknown material")),
-                "quantity_scu": number(quantity_elem.get("standardCargoUnits")) if quantity_elem is not None else None,
-                "options": [{"unit": "scu"}],
+                "quantity_scu": number(quantity_elem.get("standardCargoUnits")) if quantity_elem is not None else number(elem.get("quantity")),
+                "options": [{"unit": "item" if is_item else "scu", "min_quality": number(elem.get("minQuality"))}],
+                "quality_effects": effects,
             })
         tiers = sum(1 for elem in root.iter() if elem.tag == "CraftingBlueprintTier") or 1
         item = {
@@ -504,6 +613,7 @@ def main() -> None:
     parser.add_argument("--tools-dir", type=Path, default=DEFAULT_TOOLS)
     parser.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument("--refresh-catalogs", action="store_true", help="Also rebuild the local quality and inventory catalogs.")
     parser.add_argument("--force-extract", action="store_true")
     parser.add_argument("--use-extracted", type=Path, help="Use an existing unforge records directory.")
     parser.add_argument("--localization", type=Path, help="global.ini to use with --use-extracted.")
@@ -537,10 +647,20 @@ def main() -> None:
         "missions": sorted(missions, key=lambda row: row["name"].lower()),
         "items": sorted(items, key=lambda row: row["name"].lower()),
     }
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    temporary = args.output.with_suffix(".json.tmp")
-    temporary.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-    temporary.replace(args.output)
+    if args.refresh_catalogs:
+        # Use the same extraction, localization, and build label for every catalog.
+        import sys
+        sys.path.insert(0, str(PROJECT_ROOT))
+        from tools.build_p4k_inventory_snapshot import build_inventory_snapshot
+        quality = build_quality_catalog(items, version)
+        build = json.loads((args.game_dir / "build_manifest.id").read_text(encoding="utf-8"))["Data"]
+        inventory = build_inventory_snapshot(records, loc, version, build.get("RequestedP4ChangeNum"))
+        if not inventory["items"]:
+            raise ValueError("Inventory extraction was empty; refusing to publish.")
+        write_snapshot(args.output.with_name("blueprint_quality_effects.json"), quality)
+        write_snapshot(args.output.with_name("p4k_inventory_snapshot.json"), inventory)
+        print(f"Wrote quality effects for {len(quality['recipes']):,} blueprints and {len(inventory['items']):,} inventory items.")
+    write_snapshot(args.output, payload)
     print(
         f"Wrote {len(items):,} blueprints, {len(missions):,} missions, "
         f"and {links:,} mission reward links to {args.output}"
