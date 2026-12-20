@@ -28,6 +28,10 @@ def game_data_catalog_status(directory: Path) -> dict:
             versions = {row.get("version") for row in payload.get("missions", [])}
             version = versions.pop() if len(versions) == 1 else None
         catalogs[name] = {"version": version, "count": len(payload.get(key) or []), "sha256": digest}
+        if name == "quality":
+            catalogs[name]["unavailable_numeric_blueprints"] = (
+                payload.get("unavailable_numeric_ranges", {}).get("blueprint_count", 0)
+            )
     versions = {x["version"] for x in catalogs.values()}
     ready = len(versions) == 1 and bool(next(iter(versions))) and all(x["count"] for x in catalogs.values())
     return {"state": "ready" if ready else "mixed",
@@ -60,6 +64,15 @@ def validate_local_refresh(directory: Path) -> dict:
             if (row["name"] != ingredient["name"] or row["quantity"] != ingredient["quantity_scu"]
                 or row["slot"] != ingredient["slot"] or quality["profiles"][row["profile"]] != effects):
                 raise ValueError(f"Quality ingredient mismatch: {key}")
+    unavailable = {
+        key: sorted({stat for ingredient in ingredients for stat in ingredient.get("quality_unavailable_stats", [])})
+        for key, ingredients in recipes.items()
+        if any(ingredient.get("quality_unavailable_stats") for ingredient in ingredients)
+    }
+    range_diagnostics = quality.get("unavailable_numeric_ranges", {})
+    if (range_diagnostics.get("blueprint_count", 0) != len(unavailable)
+            or range_diagnostics.get("recipes", {}) != unavailable):
+        raise ValueError("Quality range diagnostics do not match the affected blueprints.")
     unresolved = wikelo.get("unresolved_references", {})
     released_missing = [row for row in wikelo["missions"] if row["released"] and row["mission_id"] in unresolved]
     if released_missing:

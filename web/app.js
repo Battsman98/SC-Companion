@@ -844,13 +844,17 @@ function updateBlueprintQualityRow(row) {
   const effects = JSON.parse(target.dataset.qualityEffects || "[]");
   const byStat = new Map();
   for (const effect of effects) {
-    if (effect.effect_type === "unquantified") continue;
-    const distance = Math.max(0, Number(effect.quality_min) - quality, quality - Number(effect.quality_max));
+    const distance = effect.effect_type === "unquantified"
+      ? Infinity
+      : Math.max(0, Number(effect.quality_min) - quality, quality - Number(effect.quality_max));
     if (!byStat.has(effect.stat) || distance < byStat.get(effect.stat).distance) {
       byStat.set(effect.stat, { effect, distance });
     }
   }
   target.innerHTML = [...byStat.values()].map(({effect}) => {
+    if (effect.effect_type === "unquantified") {
+      return `<span>${escapeHtml(effect.stat)} <strong>Numerical range unavailable</strong></span>`;
+    }
     const min = Number(effect.quality_min);
     const max = Number(effect.quality_max);
     const progress = max === min ? 1 : Math.max(0, Math.min(1, (quality - min) / (max - min)));
@@ -5133,6 +5137,8 @@ function renderGameDataStatus(status) {
     status.version && `Version: ${status.version}`,
     status.blueprints !== undefined && `Blueprints: ${number(status.blueprints)}`,
     status.missions !== undefined && `Missions: ${number(status.missions)}`,
+    status.catalogs?.quality?.unavailable_numeric_blueprints
+      && `Numerical quality ranges unavailable for ${number(status.catalogs.quality.unavailable_numeric_blueprints)} blueprints`,
     ...Object.entries(status.catalogs || {}).map(([name, catalog]) =>
       `${name}: ${number(catalog.count)} (${catalog.version || "Unknown"})`),
   ].filter(Boolean).join(" · ");

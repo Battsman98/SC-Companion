@@ -244,3 +244,48 @@ def test_unknown_range_leaf_is_rejected():
         assert "UnknownNewCurve" in str(error)
     else:
         raise AssertionError("Unknown numeric curve was silently ignored")
+
+
+def test_unforge_decoder_failure_preserves_unquantified_stat_and_catalog_warning():
+    import xml.etree.ElementTree as ET
+    root = ET.fromstring("""
+      <CraftingRecipe><CraftingCost_Select><context>
+        <CraftingGameplayPropertyModifierCommon gameplayPropertyRecord="test">
+          <valueRanges><valueRanges value="Error reading array property valueRanges of type varStrongPointer: System.IndexOutOfRangeException: Index was outside the bounds of the array."/></valueRanges>
+        </CraftingGameplayPropertyModifierCommon>
+      </context><options><CraftingCost_Resource resource="test"/></options>
+      </CraftingCost_Select></CraftingRecipe>
+    """)
+    unavailable = []
+    _, effects = importer.crafting_ingredient_details(next(root.iter("CraftingCost_Resource")),
+            importer.parent_map(root), {"test": "Example stat"}, {}, unavailable)
+    assert unavailable == ["Example stat"]
+    assert len(effects) == 1 and effects[0]["effect_type"] == "unquantified"
+    catalog = importer.build_quality_catalog([{
+        "blueprint_id": "example", "ingredients": [{
+            "name": "Example", "quantity_scu": 1, "slot": "Example",
+            "options": [{"min_quality": 1}], "quality_effects": effects,
+            "quality_unavailable_stats": unavailable,
+        }],
+    }], "TEST")
+    assert catalog["unavailable_numeric_ranges"]["blueprint_count"] == 1
+    assert catalog["unavailable_numeric_ranges"]["recipes"] == {"example": ["Example stat"]}
+
+
+def test_other_unforge_errors_still_fail():
+    import xml.etree.ElementTree as ET
+    root = ET.fromstring("""
+      <CraftingRecipe><CraftingCost_Select><context>
+        <CraftingGameplayPropertyModifierCommon gameplayPropertyRecord="test">
+          <valueRanges><valueRanges value="Error reading unknown array"/></valueRanges>
+        </CraftingGameplayPropertyModifierCommon>
+      </context><options><CraftingCost_Resource resource="test"/></options>
+      </CraftingCost_Select></CraftingRecipe>
+    """)
+    try:
+        importer.crafting_ingredient_details(next(root.iter("CraftingCost_Resource")),
+            importer.parent_map(root), {"test": "Test"}, {})
+    except ValueError as error:
+        assert "Unsupported crafting range list" in str(error)
+    else:
+        raise AssertionError("Unexpected decoder failure was ignored")

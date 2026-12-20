@@ -11068,7 +11068,7 @@ def _format_blueprint_ingredients(ingredients: list[BlueprintIngredient]) -> str
                 high = (effect.modifier_at_max - 1) * 100
                 ranges.append(f"Q{effect.quality_min:g} {low:+g}% → Q{effect.quality_max:g} {high:+g}%")
         for stat, ranges in ranges_by_stat.items():
-            detail = f" · {' / '.join(ranges)}" if ranges else ""
+            detail = f" · {' / '.join(ranges)}" if ranges else " · Numerical range unavailable"
             lines.append(f"  ↳ **{stat}**{detail}")
     return _limit_lines(lines, 1000)
 

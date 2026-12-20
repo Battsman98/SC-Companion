@@ -294,6 +294,19 @@ def crafting_properties(records: Path, loc: dict[str, str]) -> dict[str, str]:
     return properties
 
 
+def is_unforge_range_error(node: ET.Element) -> bool:
+    """Recognize only the observed Unforge decoder failure, not arbitrary errors."""
+    return (
+        node.tag == "valueRanges"
+        and not len(node)
+        and set(node.attrib) == {"value"}
+        and node.get("value", "").startswith(
+            "Error reading array property valueRanges of type varStrongPointer: "
+            "System.IndexOutOfRangeException:"
+        )
+    )
+
+
 def modifier_value_ranges(element: ET.Element) -> Iterator[ET.Element]:
     """Flatten DataForge list wrappers, retaining unknown leaf types for validation.
 
@@ -303,6 +316,10 @@ def modifier_value_ranges(element: ET.Element) -> Iterator[ET.Element]:
     """
     for child in element:
         if child.tag == "valueRanges":
+            if is_unforge_range_error(child):
+                # A converter error is not an empty array or a numeric range.
+                yield child
+                continue
             # Do not discard unexpected payloads masquerading as list wrappers.
             null_values = {"", "0", "null", ZERO_UUID}
             if any(key != "value" or value.lower() not in null_values
@@ -320,6 +337,7 @@ def crafting_ingredient_details(
     parents: dict[ET.Element, ET.Element],
     properties: dict[str, str],
     loc: dict[str, str],
+    unavailable_stats: list[str] | None = None,
 ) -> tuple[str | None, list[dict]]:
     """Read the selected cost's enclosing slot and quality modifier context.
 
@@ -343,14 +361,11 @@ def crafting_ingredient_details(
             value_ranges = list(modifier_value_ranges(modifier))
             # Only the range list belongs to this modifier. Do not traverse
             # arbitrary children; surface unexpected types rather than guess.
-            if not value_ranges:
-                effects.append({
-                    "stat": stat,
-                    "quality_min": 0, "quality_max": 1000,
-                    "modifier_at_min": 0, "modifier_at_max": 0,
-                    "effect_type": "unquantified",
-                })
+            decode_failed = any(is_unforge_range_error(node) for node in value_ranges)
+            modifier_effects = []
             for value_range in value_ranges:
+                if is_unforge_range_error(value_range):
+                    continue
                 if value_range.tag == "CraftingGameplayPropertyModifierValueRange_Linear":
                     effect_type = "multiplicative"
                     start, end = "modifierAtStart", "modifierAtEnd"
@@ -364,9 +379,22 @@ def crafting_ingredient_details(
                 )]
                 if any(value is None for value in values):
                     raise ValueError(f"Incomplete crafting quality range for {stat}")
-                effects.append(dict(zip(
+                modifier_effects.append(dict(zip(
                     ("quality_min", "quality_max", "modifier_at_min", "modifier_at_max"), values
                 ), stat=stat, effect_type=effect_type))
+            if decode_failed or not modifier_effects:
+                if decode_failed and unavailable_stats is not None:
+                    unavailable_stats.append(stat)
+                # The numeric fields are compatibility placeholders. Both UI
+                # and bot use effect_type and never calculate with these.
+                effects.append({
+                    "stat": stat,
+                    "quality_min": 0, "quality_max": 1000,
+                    "modifier_at_min": 0, "modifier_at_max": 0,
+                    "effect_type": "unquantified",
+                })
+            else:
+                effects.extend(modifier_effects)
         if current not in parents:
             break
         current = parents[current]
@@ -379,8 +407,13 @@ def build_quality_catalog(items: list[dict], version: str) -> dict:
     """Build the legacy bot lookup from this exact extraction's ingredients."""
     profiles, recipes = [], {}
     profile_ids = {}
+    unavailable = {}
     for item in sorted(items, key=lambda row: row["blueprint_id"].casefold()):
         rows = []
+        missing_stats = sorted({stat for ingredient in item["ingredients"]
+                                for stat in ingredient.get("quality_unavailable_stats", [])})
+        if missing_stats:
+            unavailable[item["blueprint_id"].casefold()] = missing_stats
         for ingredient in item["ingredients"]:
             effects = ingredient.get("quality_effects", [])
             if not effects:
@@ -399,7 +432,11 @@ def build_quality_catalog(items: list[dict], version: str) -> dict:
             recipes[item["blueprint_id"].casefold()] = rows
     if not recipes:
         raise ValueError("No blueprint quality modifiers were extracted; refusing to replace the catalog.")
-    return {"catalog_version": version, "sources": ["local_data_p4k"], "profiles": profiles, "recipes": recipes}
+    return {"catalog_version": version, "sources": ["local_data_p4k"], "profiles": profiles,
+            "recipes": recipes, "unavailable_numeric_ranges": {
+                "reason": "Unforge varStrongPointer valueRanges decoder error",
+                "blueprint_count": len(unavailable), "recipes": unavailable,
+            }}
 
 
 def write_snapshot(path: Path, payload: dict) -> None:
@@ -411,9 +448,10 @@ def write_snapshot(path: Path, payload: dict) -> None:
 def parse_blueprints(records: Path, loc: dict[str, str], version: str) -> tuple[list[dict], dict[str, dict]]:
     bp_dir = records / "crafting" / "blueprints" / "crafting"
     properties = crafting_properties(records, loc)
-    parsed: list[tuple[Path, ET.Element, str | None, list[tuple[ET.Element, str | None, list[dict]]]]] = []
+    parsed: list[tuple[Path, ET.Element, str | None, list[tuple[ET.Element, str | None, list[dict], list[str]]]]] = []
     material_refs: set[str] = set()
     schema_errors: dict[str, list[str]] = defaultdict(list)
+    range_decode_error_blueprints: set[str] = set()
     for path in tracked(sorted(xml_files(bp_dir)), "Reading blueprint files"):
         root = root_of(path)
         if root is None:
@@ -436,12 +474,15 @@ def parse_blueprints(records: Path, loc: dict[str, str], version: str) -> tuple[
         for elem in root.iter():
             if elem.tag not in {"CraftingCost_Resource", "CraftingCost_Item"}:
                 continue
+            unavailable_stats: list[str] = []
             try:
-                slot, effects = crafting_ingredient_details(elem, parents, properties, loc)
+                slot, effects = crafting_ingredient_details(elem, parents, properties, loc, unavailable_stats)
             except ValueError as error:
                 schema_errors[str(error)].append(path.name)
                 continue
-            ingredient_details.append((elem, slot, effects))
+            if unavailable_stats:
+                range_decode_error_blueprints.add(path.name)
+            ingredient_details.append((elem, slot, effects, sorted(set(unavailable_stats))))
         parsed.append((path, root, entity_ref, ingredient_details))
 
     if schema_errors:
@@ -450,6 +491,10 @@ def parse_blueprints(records: Path, loc: dict[str, str], version: str) -> tuple[
             for error, paths in sorted(schema_errors.items())
         )
         raise ValueError(f"Blueprint schema validation failed before material resolution:\n{summary}")
+    if range_decode_error_blueprints:
+        print(f"WARNING: Unforge could not decode some numeric crafting quality ranges in "
+              f"{len(range_decode_error_blueprints):,} blueprints. Affected stats remain visible "
+              "as unquantified; no numeric values are estimated.", flush=True)
     names = build_reference_names(records, loc)
     materials = resolve_material_names(records, material_refs, loc, names)
     items: list[dict] = []
@@ -474,7 +519,7 @@ def parse_blueprints(records: Path, loc: dict[str, str], version: str) -> tuple[
                 + int(time_elem.get("seconds", "0"))
             )
         ingredients = []
-        for elem, slot, effects in ingredient_details:
+        for elem, slot, effects, unavailable_stats in ingredient_details:
             ref = elem.get("resource") or elem.get("entityClass")
             quantity_elem = next((child for child in elem.iter() if child.get("standardCargoUnits") is not None), None)
             is_item = elem.tag == "CraftingCost_Item"
@@ -484,6 +529,7 @@ def parse_blueprints(records: Path, loc: dict[str, str], version: str) -> tuple[
                 "quantity_scu": number(quantity_elem.get("standardCargoUnits")) if quantity_elem is not None else number(elem.get("quantity")),
                 "options": [{"unit": "item" if is_item else "scu", "min_quality": number(elem.get("minQuality"))}],
                 "quality_effects": effects,
+                **({"quality_unavailable_stats": unavailable_stats} if unavailable_stats else {}),
             })
         tiers = sum(1 for elem in root.iter() if elem.tag == "CraftingBlueprintTier") or 1
         item = {
