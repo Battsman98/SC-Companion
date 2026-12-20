@@ -842,12 +842,27 @@ function updateBlueprintQualityRow(row) {
   const quality = Number(slider.value);
   numberInput.value = quality;
   const effects = JSON.parse(target.dataset.qualityEffects || "[]");
-  target.innerHTML = effects.map((effect) => {
+  const byStat = new Map();
+  for (const effect of effects) {
+    const distance = effect.effect_type === "unquantified"
+      ? Infinity
+      : Math.max(0, Number(effect.quality_min) - quality, quality - Number(effect.quality_max));
+    if (!byStat.has(effect.stat) || distance < byStat.get(effect.stat).distance) {
+      byStat.set(effect.stat, { effect, distance });
+    }
+  }
+  target.innerHTML = [...byStat.values()].map(({effect}) => {
+    if (effect.effect_type === "unquantified") {
+      return `<span>${escapeHtml(effect.stat)} <strong>Numerical range unavailable</strong></span>`;
+    }
     const min = Number(effect.quality_min);
     const max = Number(effect.quality_max);
     const progress = max === min ? 1 : Math.max(0, Math.min(1, (quality - min) / (max - min)));
     const modifier = Number(effect.modifier_at_min) + progress * (Number(effect.modifier_at_max) - Number(effect.modifier_at_min));
-    return `<span>${escapeHtml(effect.stat)} <strong>×${modifier.toFixed(3)} (${((modifier - 1) * 100).toFixed(1)}%)</strong></span>`;
+    const value = effect.effect_type === "additive"
+      ? `${modifier >= 0 ? "+" : ""}${Math.round(modifier)}`
+      : `×${modifier.toFixed(3)} (${((modifier - 1) * 100).toFixed(1)}%)`;
+    return `<span>${escapeHtml(effect.stat)} <strong>${value}</strong></span>`;
   }).join("");
 }
 
@@ -1040,11 +1055,10 @@ function renderMission(item) {
 
 function renderWikeloMission(item) {
   const formatItems = (items) => items?.map((entry) => {
-    const quantity = number(entry.quantity);
-    const unit = entry.unit === "SCU" ? " SCU" : `×`;
-    return entry.unit === "SCU"
-      ? `${quantity}${unit} ${escapeHtml(entry.name)}`
-      : `${quantity}${unit} ${escapeHtml(entry.name)}`;
+    const quantity = number(entry.quantity) + (entry.max_quantity > entry.quantity ? `–${number(entry.max_quantity)}` : "");
+    const unit = entry.unit === "SCU" ? " SCU" : "×";
+    const note = entry.note ? ` (${escapeHtml(entry.note)})` : "";
+    return `${quantity}${unit} ${escapeHtml(entry.name)}${note}`;
   }).join("<br>");
   const needsMetamaterial146 = item.requirements?.some(
     (entry) => entry.name === "Metamaterial Test #146",
@@ -1053,7 +1067,7 @@ function renderWikeloMission(item) {
     ["Reward", formatItems(item.rewards) || "Reward details unavailable"],
     ["Turn in", formatItems(item.requirements) || "No turn-in items listed"],
     ["How to get Metamaterial Test #146", needsMetamaterial146
-      ? "Accept <strong>Extra Special Wolf</strong> to unlock its blueprint, then craft it with 2 SCU Titanium (Q900+), 2 SCU Riccite (Q800+), and 4 Yormandi Eyes."
+      ? "Search Blueprints for <strong>Metamaterial Test #146</strong> to see the current unlock mission and crafting materials."
       : null],
     ["Wikelo reputation required", `${escapeHtml(item.reputation_required_name)} (${number(item.reputation_required)} rep)`],
     ["Wikelo reputation awarded", item.reputation_reward === null || item.reputation_reward === undefined
@@ -5123,6 +5137,10 @@ function renderGameDataStatus(status) {
     status.version && `Version: ${status.version}`,
     status.blueprints !== undefined && `Blueprints: ${number(status.blueprints)}`,
     status.missions !== undefined && `Missions: ${number(status.missions)}`,
+    status.catalogs?.quality?.unavailable_numeric_blueprints
+      && `Numerical quality ranges unavailable for ${number(status.catalogs.quality.unavailable_numeric_blueprints)} blueprints`,
+    ...Object.entries(status.catalogs || {}).map(([name, catalog]) =>
+      `${name}: ${number(catalog.count)} (${catalog.version || "Unknown"})`),
   ].filter(Boolean).join(" · ");
   outputs.gameDataStatus.innerHTML = `<p class="state">${escapeHtml(status.message || "Ready.")}</p>${details ? `<small>${escapeHtml(details)}</small>` : ""}`;
 }

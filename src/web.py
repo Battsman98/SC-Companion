@@ -6635,19 +6635,20 @@ async def audit_rsi_import_health(_: None = Depends(require_bot_admin)) -> dict[
 
 @app.get("/api/game-data/status")
 async def game_data_status() -> dict[str, Any]:
-    snapshot_path = Path(__file__).resolve().parents[1] / "data" / "blueprints_snapshot.json"
+    from src.sources.game_data_status import game_data_catalog_status
+
+    directory = Path(__file__).resolve().parents[1] / "data"
     try:
-        payload = json.loads(snapshot_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
+        status = game_data_catalog_status(directory)
+    except (OSError, ValueError, TypeError) as error:
         raise HTTPException(status_code=503, detail="The deployed game database is unavailable.") from error
-    source = payload.get("source") or {}
     return {
-        "state": "ready",
-        "message": "The hosted website and Discord bot are using this deployed game database.",
-        "version": source.get("version") or "Unknown",
-        "blueprints": len(payload.get("items") or []),
-        "missions": len(payload.get("missions") or []),
-        "updated_at": int(snapshot_path.stat().st_mtime),
+        **status,
+        "message": (
+            "All locally mined game catalogs on the hosted website match."
+            if status["state"] == "ready" else "Game catalogs have different or missing versions."
+        ),
+        "updated_at": int((directory / "blueprints_snapshot.json").stat().st_mtime),
     }
 
 

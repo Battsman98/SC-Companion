@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call, patch
 
@@ -8,6 +9,7 @@ from src.bot import (
     BlueprintDetailView,
     GameAssistBot,
     _blueprint_mining_embeds,
+    _blueprint_stat_ingredients,
     build_blueprint_embed,
     _blueprint_mission_page_count,
     _blueprint_result_label,
@@ -494,13 +496,30 @@ def test_exact_choice_match_requires_full_normalized_match() -> None:
     assert _exact_choice_match("iron", ["Chiron Arms"]) is None
 
 
+def _formatting_quality_catalog(blueprint: BlueprintResult, slots_and_stats: list[tuple[str, str]]) -> dict:
+    """Synthetic fixed test data; never depend on the deployed game build."""
+    assert len(blueprint.ingredients) == len(slots_and_stats)
+    return {
+        "catalog_version": blueprint.version,
+        "profiles": [[{
+            "stat": stat, "quality_min": 0, "quality_max": 1000,
+            "modifier_at_min": 0.9, "modifier_at_max": 1.1,
+            "effect_type": "multiplicative",
+        }] for _, stat in slots_and_stats],
+        "recipes": {blueprint.blueprint_id: [{
+            "name": ingredient.name, "quantity": ingredient.quantity,
+            "slot": slot, "min_quality": 1, "profile": index,
+        } for index, (ingredient, (slot, _)) in enumerate(zip(blueprint.ingredients, slots_and_stats))]},
+    }
+
+
 def test_blueprint_search_shows_the_stat_each_cooler_material_changes() -> None:
     blueprint = BlueprintResult(
         name="Glacier",
         category="Cooler",
         craft_time_seconds=660,
         tiers=1,
-        version="SC-ALPHA-4.10.2-12913470",
+        version="TEST-CRAFTING-BUILD",
         ingredients=[
             BlueprintIngredient("Stileron", 0.16, "SCU", None),
             BlueprintIngredient("Pressurized Ice", 0.16, "SCU", None),
@@ -512,11 +531,28 @@ def test_blueprint_search_shows_the_stat_each_cooler_material_changes() -> None:
         blueprint_id="bp_craft_cool_aegs_s01_glacier_scitem",
     )
 
-    embed = build_blueprint_embed(blueprint, quality_values={"*": 750})
+    catalog = _formatting_quality_catalog(blueprint, [
+        ("Shell", "Integrity"), ("Coolant", "Coolant Rating"), ("Pump Impeller", "Coolant Rating"),
+    ])
+    with patch("src.bot._blueprint_stat_catalog", return_value=catalog):
+        embed = build_blueprint_embed(blueprint, quality_values={"*": 750})
     materials, calculation = [field.value for field in embed.fields[:2]]
     assert "**Stileron**: 0.16 SCU (Shell)\n  ↳ **Integrity**" in materials
     assert "**Borase**: 0.10 SCU (Pump Impeller)\n  ↳ **Coolant Rating**" in materials
     assert calculation.count("Coolant Rating:") == 2
+
+    with patch("src.bot._blueprint_stat_catalog", return_value=catalog):
+        wrong_version = replace(blueprint, version="DIFFERENT-BUILD")
+        assert _blueprint_stat_ingredients(wrong_version) == wrong_version.ingredients
+        direct = replace(wrong_version, ingredients=[
+            replace(wrong_version.ingredients[0], slot="Direct Slot", quality_effects=[
+                BlueprintQualityEffect("Current stat", 0, 1000, 0.8, 1.2, "multiplicative"),
+            ]),
+        ])
+        assert _blueprint_stat_ingredients(direct) == direct.ingredients
+        direct_embed = build_blueprint_embed(direct, quality_values={"*": 750})
+    assert "Current stat" in direct_embed.fields[0].value
+    assert "Integrity" not in direct_embed.fields[0].value
 
 
 def test_blueprint_material_button_and_mining_report_work_without_missions(tmp_path) -> None:
@@ -525,7 +561,7 @@ def test_blueprint_material_button_and_mining_report_work_without_missions(tmp_p
         category=None,
         craft_time_seconds=1680,
         tiers=1,
-        version="SC-ALPHA-4.10.2-12913470",
+        version="TEST-CRAFTING-BUILD",
         ingredients=[
             BlueprintIngredient("Titanium", 1.16, "SCU", None),
             BlueprintIngredient("Gold", 0.4, "SCU", None),
@@ -563,7 +599,11 @@ def test_blueprint_material_button_and_mining_report_work_without_missions(tmp_p
         try:
             view = BlueprintDetailView(blueprint)
             assert [item.label for item in view.children] == ["Show Material Info"]
-            summary, mining = await _blueprint_mining_embeds(bot, blueprint)
+            catalog = _formatting_quality_catalog(blueprint, [
+                ("Reinforced Frame", "Integrity"), ("Wiring", "Impact Force"), ("Core", "Impact Force"),
+            ])
+            with patch("src.bot._blueprint_stat_catalog", return_value=catalog):
+                summary, mining = await _blueprint_mining_embeds(bot, blueprint)
         finally:
             await cache.close()
 
