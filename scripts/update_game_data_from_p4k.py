@@ -56,6 +56,7 @@ def extract_game_data(game_dir: Path, tools_dir: Path, cache_dir: Path, force: b
         if not path.exists():
             raise FileNotFoundError(path)
 
+    fingerprint = cache_fingerprint(game_dir)
     stamp = cache_dir / ".p4k_size"
     records = cache_dir / "libs" / "foundry" / "records"
     english_ini = cache_dir / "Localization" / "english" / "global.ini"
@@ -64,7 +65,7 @@ def extract_game_data(game_dir: Path, tools_dir: Path, cache_dir: Path, force: b
         and stamp.exists()
         and records.exists()
         and english_ini.exists()
-        and stamp.read_text(encoding="utf-8").strip() == cache_fingerprint(game_dir)
+        and stamp.read_text(encoding="utf-8").strip() == fingerprint
     )
     if fresh:
         print("Using the existing local extraction cache.")
@@ -89,12 +90,14 @@ def extract_game_data(game_dir: Path, tools_dir: Path, cache_dir: Path, force: b
     staged_localization = staging / "Data" / "Localization"
     if not staged_records.exists():
         raise FileNotFoundError("The DataForge converter did not produce records.")
+    if cache_fingerprint(game_dir) != fingerprint:
+        raise ValueError("The installed game changed during extraction; run again.")
     if cache_dir.exists():
         shutil.rmtree(cache_dir)
     cache_dir.mkdir(parents=True)
     shutil.move(str(staging / "Data" / "libs"), str(cache_dir / "libs"))
     shutil.move(str(staged_localization), str(cache_dir / "Localization"))
-    stamp.write_text(cache_fingerprint(game_dir), encoding="utf-8")
+    stamp.write_text(fingerprint, encoding="utf-8")
     shutil.rmtree(staging)
     return cache_dir / "libs" / "foundry" / "records", cache_dir / "Localization" / "english" / "global.ini"
 
@@ -317,17 +320,22 @@ def crafting_ingredient_details(
             if stat is None:
                 raise ValueError(f"Unresolved crafting property: {ref}")
             for value_range in modifier.findall("./valueRanges/*"):
-                if value_range.tag != "CraftingGameplayPropertyModifierValueRange_Linear":
-                    # Do not approximate unknown range types as linear.
+                if value_range.tag == "CraftingGameplayPropertyModifierValueRange_Linear":
+                    effect_type = "multiplicative"
+                    start, end = "modifierAtStart", "modifierAtEnd"
+                elif value_range.tag == "CraftingGameplayPropertyModifierValueRange_LinearIntegerAdditive":
+                    effect_type = "additive"
+                    start, end = "additiveModifierAtStart", "additiveModifierAtEnd"
+                else:
                     raise ValueError(f"Unsupported crafting value range: {value_range.tag}")
                 values = [number(value_range.get(attr)) for attr in (
-                    "startQuality", "endQuality", "modifierAtStart", "modifierAtEnd"
+                    "startQuality", "endQuality", start, end
                 )]
                 if any(value is None for value in values):
                     raise ValueError(f"Incomplete crafting quality range for {stat}")
                 effects.append(dict(zip(
                     ("quality_min", "quality_max", "modifier_at_min", "modifier_at_max"), values
-                ), stat=stat, effect_type="additive" if stat.casefold() == "power pips" else "multiplicative"))
+                ), stat=stat, effect_type=effect_type))
         if current not in parents:
             break
         current = parents[current]
@@ -613,12 +621,13 @@ def main() -> None:
     parser.add_argument("--tools-dir", type=Path, default=DEFAULT_TOOLS)
     parser.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
-    parser.add_argument("--refresh-catalogs", action="store_true", help="Also rebuild the local quality and inventory catalogs.")
+    parser.add_argument("--refresh-catalogs", action="store_true", help="Also rebuild the local quality, inventory and Wikelo catalogs.")
     parser.add_argument("--force-extract", action="store_true")
     parser.add_argument("--use-extracted", type=Path, help="Use an existing unforge records directory.")
     parser.add_argument("--localization", type=Path, help="global.ini to use with --use-extracted.")
     args = parser.parse_args()
 
+    initial_fingerprint = cache_fingerprint(args.game_dir)
     if args.use_extracted:
         records = args.use_extracted
         localization = args.localization
@@ -639,7 +648,7 @@ def main() -> None:
     payload = {
         "source": {
             "kind": "local_data_p4k",
-            "path": str(args.game_dir / "Data.p4k"),
+            "path": "Data.p4k",
             "version": version,
             "manual_update": True,
         },
@@ -652,14 +661,22 @@ def main() -> None:
         import sys
         sys.path.insert(0, str(PROJECT_ROOT))
         from tools.build_p4k_inventory_snapshot import build_inventory_snapshot
+        from scripts.build_wikelo_from_p4k import build_wikelo_snapshot
         quality = build_quality_catalog(items, version)
         build = json.loads((args.game_dir / "build_manifest.id").read_text(encoding="utf-8"))["Data"]
         inventory = build_inventory_snapshot(records, loc, version, build.get("RequestedP4ChangeNum"))
+        wikelo = build_wikelo_snapshot(records, loc, version, blueprint_records)
+        if cache_fingerprint(args.game_dir) != initial_fingerprint:
+            raise ValueError("The installed game changed during extraction; run the updater again.")
         if not inventory["items"]:
             raise ValueError("Inventory extraction was empty; refusing to publish.")
         write_snapshot(args.output.with_name("blueprint_quality_effects.json"), quality)
         write_snapshot(args.output.with_name("p4k_inventory_snapshot.json"), inventory)
+        write_snapshot(args.output.with_name("wikelo_missions_snapshot.json"), wikelo)
+        print(f"Wrote {len(wikelo['missions']):,} Wikelo contracts.")
         print(f"Wrote quality effects for {len(quality['recipes']):,} blueprints and {len(inventory['items']):,} inventory items.")
+    if cache_fingerprint(args.game_dir) != initial_fingerprint:
+        raise ValueError("The installed game changed during extraction; run the updater again.")
     write_snapshot(args.output, payload)
     print(
         f"Wrote {len(items):,} blueprints, {len(missions):,} missions, "

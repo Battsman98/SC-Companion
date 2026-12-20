@@ -10762,7 +10762,11 @@ def build_wikelo_embed(result: WikeloMissionResult) -> discord.Embed:
         lines = []
         for item in items:
             quantity = f"{item.quantity:g}" if isinstance(item.quantity, (int, float)) else str(item.quantity)
-            lines.append(f"• {quantity}{' SCU' if item.unit == 'SCU' else '×'} {item.name}")
+            if item.max_quantity is not None and item.max_quantity > item.quantity:
+                quantity += f"–{item.max_quantity:g}"
+            note = f" ({item.note})" if item.note else ""
+            unit = " SCU" if item.unit == "SCU" else "×"
+            lines.append(f"• {quantity}{unit} {item.name}{note}")
         return "\n".join(lines)[:1024]
 
     embed.add_field(name="Reward", value=format_items(result.rewards) or "Reward details unavailable", inline=False)
@@ -10771,8 +10775,8 @@ def build_wikelo_embed(result: WikeloMissionResult) -> discord.Embed:
         embed.add_field(
             name="How to Get Metamaterial Test #146",
             value=(
-                "Accept **Extra Special Wolf** to unlock its blueprint, then craft it with "
-                "2 SCU Titanium (Q900+), 2 SCU Riccite (Q800+), and 4 Yormandi Eyes."
+                "Search Blueprints for **Metamaterial Test #146** to see the current "
+                "unlock mission and crafting materials."
             ),
             inline=False,
         )

@@ -8,7 +8,7 @@ SNAPSHOT_PATH = Path(__file__).resolve().parents[2] / "data" / "wikelo_missions_
 
 
 class WikeloSource:
-    name = "Star Citizen Wiki"
+    name = "Wikelo mission catalog"
 
     def __init__(self, snapshot_path: Path = SNAPSHOT_PATH) -> None:
         self._snapshot_path = snapshot_path
@@ -97,6 +97,8 @@ class WikeloSource:
                 name=str(item.get("name") or "Unknown item"),
                 quantity=item.get("quantity") or 0,
                 unit=str(item.get("unit") or "item"),
+                note=item.get("note"),
+                max_quantity=item.get("max_quantity"),
             ) for item in row.get(key, []) if isinstance(item, dict)]
         return WikeloMissionResult(
             mission_id=str(row.get("mission_id") or ""), name=str(row.get("name") or "Unknown mission"),

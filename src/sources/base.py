@@ -184,6 +184,8 @@ class WikeloRequirement:
     name: str
     quantity: int | float
     unit: str
+    note: str | None = None
+    max_quantity: int | float | None = None
 
 
 @dataclass(frozen=True)
