@@ -1063,6 +1063,9 @@ class SQLiteCache:
             ("DELETE FROM award_completion_reports WHERE guild_id = ?", (guild_id,)),
             ("DELETE FROM award_definitions WHERE guild_id = ?", (guild_id,)),
             ("DELETE FROM award_guild_settings WHERE guild_id = ?", (guild_id,)),
+            ("DELETE FROM reputation_progress WHERE guild_id = ?", (guild_id,)),
+            ("DELETE FROM discord_monthly_activity WHERE guild_id = ?", (guild_id,)),
+            ("DELETE FROM discord_voice_sessions WHERE guild_id = ?", (guild_id,)),
             ("DELETE FROM guild_bot_settings WHERE guild_id = ?", (guild_id,)),
             ("DELETE FROM user_managed_guilds WHERE guild_id = ?", (guild_id,)),
             ("DELETE FROM feedback_ticket_mirrors WHERE origin_guild_id = ?", (guild_id,)),
@@ -2446,6 +2449,10 @@ class SQLiteCache:
             """,
             (guild_id, user_id, month, json.dumps(sorted(active_days)), timestamp),
         )
+        self._connection.commit()
+
+    async def clear_discord_voice_sessions(self, guild_id: int) -> None:
+        self._connection.execute("DELETE FROM discord_voice_sessions WHERE guild_id = ?", (guild_id,))
         self._connection.commit()
 
     async def start_discord_voice_session(self, guild_id: int, user_id: int, at: int | None = None) -> None:

@@ -509,12 +509,12 @@ def test_activity_command_does_not_require_reputation() -> None:
     assert '"VOICE"' in card_source
     assert '"ACTIVE DAYS"' in card_source
     assert 'accent = "#38c8f4"' in card_source
-    assert "self.tree.add_command(activity_command" in setup_source
+    assert "award_group, rep_command, reputation_submit_command, activity_command" in setup_source
 
 
-def test_testing_guild_commands_pass_the_shared_bot_gate() -> None:
+def test_public_award_progress_commands_pass_the_shared_bot_gate() -> None:
     source = inspect.getsource(GameAssistCommandTree.interaction_check)
 
-    assert "testing_guild_utility" in source
+    assert "award_progress_utility" in source
     assert 'command_name in {"activity", "rep", "rep-submit"}' in source
     assert 'command_name.startswith("award ")' in source

@@ -1057,7 +1057,8 @@ async def _discord_guild_roles(guild_id: int) -> list[dict[str, Any]]:
             if response.status >= 400 or not isinstance(payload, list):
                 raise HTTPException(status_code=503, detail="Discord roles are temporarily unavailable.")
     return [{"id": int(role["id"]), "name": str(role.get("name") or "role"),
-             "managed": bool(role.get("managed")), "color": int(role.get("color") or 0)} for role in payload]
+             "managed": bool(role.get("managed")), "color": int(role.get("color") or 0),
+             "permissions": str(role.get("permissions") or "0")} for role in payload]
 
 
 async def _discord_guild_member(guild_id: int, member_id: int) -> dict[str, Any]:
@@ -1092,8 +1093,23 @@ async def _send_award_announcement(channel_id: int | None, content: str) -> None
 
 
 async def _ensure_discord_award_role(guild_id: int, award_name: str,
-                                     role_color: int | None = None) -> dict[str, Any]:
+                                     role_color: int | None = None, *, award_id: int | None = None) -> dict[str, Any]:
     roles = await _discord_guild_roles(guild_id)
+    if award_id is not None and guild_id != state().settings.award_test_guild_id:
+        key = f"guild:{guild_id}:award-role:{award_id}"
+        saved = await state().cache.get(key)
+        role = next((item for item in roles if saved and int(item["id"]) == int(saved)), None)
+        if role is not None and (int(role["id"]) == guild_id or role["managed"] or int(role.get("permissions") or 0)):
+            raise HTTPException(status_code=409, detail="The tracked award role now has server permissions or is managed; remove those permissions before using it for awards.")
+        color = 14002510 if role_color is None else role_color
+        if role is None:
+            role = await _discord_api("POST", f"/guilds/{guild_id}/roles", bot_token=_public_bot_token(),
+                json_payload={"name": award_name[:100], "permissions": "0", "color": color, "mentionable": True})
+            await state().cache.set(key, int(role["id"]), 315360000)
+        elif role["name"] != award_name[:100] or int(role.get("color") or 0) != color:
+            role = await _discord_api("PATCH", f"/guilds/{guild_id}/roles/{role['id']}", bot_token=_public_bot_token(),
+                json_payload={"name": award_name[:100], "color": color, "mentionable": True})
+        return role
     role = next(
         (item for item in roles if item["name"].casefold() == award_name.casefold() and not item["managed"]),
         None,
@@ -1113,8 +1129,9 @@ async def _ensure_discord_award_role(guild_id: int, award_name: str,
 
 
 async def _assign_discord_award_role(guild_id: int, member_id: int, award_name: str,
-                                     role_color: int | None = None) -> int:
-    role = await _ensure_discord_award_role(guild_id, award_name, role_color)
+                                     role_color: int | None = None, *, award_id: int | None = None) -> int:
+    role = await (_ensure_discord_award_role(guild_id, award_name, role_color, award_id=award_id)
+                  if award_id is not None else _ensure_discord_award_role(guild_id, award_name, role_color))
     await _discord_api(
         "PUT", f"/guilds/{guild_id}/members/{member_id}/roles/{role['id']}",
         bot_token=_public_bot_token(),
@@ -1257,8 +1274,11 @@ async def guild_bot_configuration(guild_id: int, user=Depends(require_user)) -> 
     enabled_default = guild_id == state().settings.discord_guild_id and stored is None
     modules = normalize_module_settings(stored.get("modules") if stored else None, enabled_default=enabled_default)
     channels = await _discord_guild_channels(guild_id) if bot_guild is not None else []
-    awards_available = guild_id == state().settings.award_test_guild_id
-    development = (await state().cache.get(f"guild:{guild_id}:development-announcements") or {}) if awards_available else None
+    awards_available = bot_guild is not None
+    testing_guild = guild_id == state().settings.award_test_guild_id
+    if awards_available:
+        await _verify_live_guild_manager(guild_id, user.id)
+    development = (await state().cache.get(f"guild:{guild_id}:development-announcements") or {}) if awards_available and testing_guild else None
     if development is not None:
         detected = next((item for item in channels if item["name"] == "development-announcements" and item["type"] in {0, 5}), None)
         if not any(int(item["id"]) == development.get("channel_id") for item in channels):
@@ -1271,7 +1291,7 @@ async def guild_bot_configuration(guild_id: int, user=Depends(require_user)) -> 
     award_reports = await state().cache.pending_award_reports(guild_id, 50) if awards_available else []
     award_grants = await state().cache.award_grants(guild_id, 100) if awards_available else []
     reputation_settings = (await state().cache.get(f"guild:{guild_id}:reputation-settings") or {}) if awards_available else None
-    if awards_available:
+    if awards_available and testing_guild:
         channel_by_name = {item["name"]: int(item["id"]) for item in channels}
         award_channel_settings.setdefault("panel_channel_id", channel_by_name.get("award-panel"))
         reputation_settings.pop("guidelines_channel_id", None)
@@ -1279,7 +1299,7 @@ async def guild_bot_configuration(guild_id: int, user=Depends(require_user)) -> 
         reputation_settings.setdefault("application_channel_id", channel_by_name.get("rep-submissions"))
         reputation_settings.setdefault("activity_channel_id", channel_by_name.get("activity"))
         reputation_settings.pop("auto_verify", None)
-    if bot_guild is not None and awards_available:
+    if bot_guild is not None and testing_guild:
         for award in award_definitions:
             try:
                 await _ensure_discord_award_role(guild_id, award["name"], award["role_color"])
@@ -1338,14 +1358,16 @@ async def guild_bot_configuration(guild_id: int, user=Depends(require_user)) -> 
                 "manager_role_id": _snowflake(award_settings.get("manager_role_id")),
                 "announcement_channel_id": _snowflake(award_settings.get("announcement_channel_id")),
                 "panel_channel_id": _snowflake(award_channel_settings.get("panel_channel_id")),
+                "setup_error": await state().cache.get(f"guild:{guild_id}:award-setup-error"),
             } if award_settings else None,
             "definitions": award_definitions,
             "pending_reports": award_reports,
             "grants": award_grants,
-            "roles": [{**role, "id": _snowflake(role["id"])} for role in roles if not role["managed"]],
+            "roles": [{**role, "id": _snowflake(role["id"])} for role in roles if not role["managed"] and int(role["id"]) != guild_id],
         } if awards_available else None,
         "reputation": {
             **reputation_settings,
+            "setup_error": await state().cache.get(f"guild:{guild_id}:reputation-setup-error"),
             "reviewer_role_id": _snowflake(reputation_settings.get("reviewer_role_id")),
             "submission_channel_id": _snowflake(reputation_settings.get("submission_channel_id")),
             "application_channel_id": _snowflake(reputation_settings.get("application_channel_id")),
@@ -1402,8 +1424,6 @@ async def save_guild_bot_configuration(
 
 
 async def _award_dashboard_manager(guild_id: int, user: Any) -> dict[str, Any]:
-    if guild_id != state().settings.award_test_guild_id:
-        raise HTTPException(status_code=404, detail="Awards are limited to the SC Companion testing Discord.")
     guild = await _managed_guild(user, guild_id)
     await _verify_live_guild_manager(guild_id, user.id)
     return guild
@@ -1449,11 +1469,11 @@ async def save_award_dashboard_settings(guild_id: int, payload: AwardSettingsReq
                                         user=Depends(require_user)) -> dict[str, Any]:
     await _award_dashboard_manager(guild_id, user)
     roles = await _discord_guild_roles(guild_id)
-    valid_roles = {role["id"] for role in roles if not role["managed"]}
+    valid_roles = {role["id"] for role in roles if not role["managed"] and int(role["id"]) != guild_id}
     manager_role_id = payload.manager_role_id
     if payload.auto_create_role:
         role = next((item for item in roles
-                     if item["name"].casefold() == "award manager" and not item["managed"]), None)
+                     if item["name"].casefold() == "award manager" and not item["managed"] and int(item["id"]) != guild_id), None)
         if role is None:
             role = await _discord_api(
                 "POST", f"/guilds/{guild_id}/roles", bot_token=_public_bot_token(),
@@ -1466,12 +1486,12 @@ async def save_award_dashboard_settings(guild_id: int, payload: AwardSettingsReq
         raise HTTPException(status_code=422, detail="The selected award-manager role is unavailable.")
     if payload.announcement_channel_id is not None and payload.announcement_channel_id not in valid_channels:
         raise HTTPException(status_code=422, detail="The selected announcement channel is unavailable.")
+    if "panel_channel_id" in payload.model_fields_set and payload.panel_channel_id is not None and payload.panel_channel_id not in valid_channels:
+        raise HTTPException(status_code=422, detail="The selected award panel channel is unavailable.")
     await state().cache.save_award_settings(
         guild_id, payload.enabled, manager_role_id, user.id, payload.announcement_channel_id
     )
     if "panel_channel_id" in payload.model_fields_set:
-        if payload.panel_channel_id is not None and payload.panel_channel_id not in valid_channels:
-            raise HTTPException(status_code=422, detail="The selected award panel channel is unavailable.")
         await state().cache.set(
             f"guild:{guild_id}:award-channel-settings",
             {"panel_channel_id": payload.panel_channel_id}, 315360000,
@@ -1483,6 +1503,13 @@ async def save_award_dashboard_settings(guild_id: int, payload: AwardSettingsReq
 @app.post("/api/bot-management/guilds/{guild_id}/awards/channel")
 async def create_award_announcement_channel(guild_id: int, user=Depends(require_user)) -> dict[str, Any]:
     await _award_dashboard_manager(guild_id, user)
+    if guild_id != state().settings.award_test_guild_id:
+        settings = await state().cache.award_settings(guild_id)
+        if not settings.get("enabled"):
+            raise HTTPException(status_code=422, detail="Enable Awards before creating channels.")
+        await state().cache.set(f"guild:{guild_id}:award-setup-requested", True, 315360000)
+        await state().cache.request_public_discord_setup(guild_id)
+        return {"status": "pending", "message": "Awards setup queued."}
     channels = await _discord_guild_channels(guild_id)
     category = next(
         (channel for channel in channels if channel["type"] == 4 and channel["name"].casefold()
@@ -1562,7 +1589,7 @@ async def save_reputation_settings(guild_id: int, payload: ReputationSettingsReq
                 json_payload={"name": "Reputation Reviewer", "mentionable": True},
             )
         role_id = int(role["id"])
-    elif role_id is not None and role_id not in {item["id"] for item in roles if not item["managed"]}:
+    elif role_id is not None and role_id not in {item["id"] for item in roles if not item["managed"] and int(item["id"]) != guild_id}:
         raise HTTPException(status_code=422, detail="The selected reputation reviewer role is unavailable.")
     current = await state().cache.get(f"guild:{guild_id}:reputation-settings") or {}
     settings = {**current, "enabled": payload.enabled, "reviewer_role_id": role_id}
@@ -1571,12 +1598,26 @@ async def save_reputation_settings(guild_id: int, payload: ReputationSettingsReq
         if field_name in payload.model_fields_set:
             settings[field_name] = getattr(payload, field_name)
     settings.pop("guidelines_channel_id", None)
+    if settings.get("submission_channel_id") and settings["submission_channel_id"] in (
+        settings.get("application_channel_id"), settings.get("activity_channel_id")
+    ):
+        raise HTTPException(status_code=422, detail="The private review queue must be separate from public application and activity channels.")
     await state().cache.set(f"guild:{guild_id}:reputation-settings", settings, 315360000)
+    if not payload.enabled and guild_id != state().settings.award_test_guild_id:
+        await state().cache.clear_discord_voice_sessions(guild_id)
+    await state().cache.request_public_discord_setup(guild_id)
     return {"status": "saved", **settings}
 
 
 async def _create_reputation_channels(guild_id: int, user: Any) -> dict[str, Any]:
     await _award_dashboard_manager(guild_id, user)
+    if guild_id != state().settings.award_test_guild_id:
+        settings = await state().cache.get(f"guild:{guild_id}:reputation-settings") or {}
+        if not settings.get("enabled") or not settings.get("reviewer_role_id"):
+            raise HTTPException(status_code=422, detail="Enable Reputation and choose a dedicated reviewer role first.")
+        await state().cache.set(f"guild:{guild_id}:reputation-setup-requested", True, 315360000)
+        await state().cache.request_public_discord_setup(guild_id)
+        return {"status": "pending", "message": "Reputation channels and private review setup queued."}
     channels = await _discord_guild_channels(guild_id)
     category = next((item for item in channels if item["type"] == 4 and item["name"].casefold() == "📊 reputation progress".casefold()), None)
     if category is None:
@@ -1842,7 +1883,7 @@ async def create_award_from_dashboard(guild_id: int, payload: AwardDefinitionReq
         guild_id, payload.name.strip(), payload.description.strip(), payload.award_type, requirements, user.id,
         auto_grant=False, role_color=int(payload.role_color[1:], 16),
     )
-    role = await _ensure_discord_award_role(guild_id, payload.name.strip(), int(payload.role_color[1:], 16))
+    role = await _ensure_discord_award_role(guild_id, payload.name.strip(), int(payload.role_color[1:], 16), award_id=award_id)
     return {"status": "created", "award_id": award_id, "role_id": _snowflake(role["id"])}
 
 
@@ -1859,6 +1900,13 @@ async def update_award_from_dashboard(guild_id: int, award_id: int, payload: Awa
            for item in existing):
         raise HTTPException(status_code=409, detail="An award with that name already exists.")
     next_name = payload.name.strip()
+    if guild_id != state().settings.award_test_guild_id:
+        role_color = int(payload.role_color[1:], 16)
+        await _ensure_discord_award_role(guild_id, next_name, role_color, award_id=award_id)
+        await state().cache.update_award_definition(
+            guild_id, award_id, name=next_name, description=payload.description.strip(),
+            requirements=requirements, active=payload.active, auto_grant=False, role_color=role_color)
+        return {"status": "saved"}
     if next_name.casefold() != award["name"].casefold():
         roles = await _discord_guild_roles(guild_id)
         old_role = next(
@@ -1899,14 +1947,17 @@ async def delete_award_from_dashboard(guild_id: int, award_id: int,
     if award is None:
         raise HTTPException(status_code=404, detail="That award was not found.")
     roles = await _discord_guild_roles(guild_id)
-    role = next(
-        (item for item in roles if item["name"].casefold() == award["name"].casefold() and not item["managed"]),
-        None,
-    )
+    if guild_id != state().settings.award_test_guild_id:
+        saved = await state().cache.get(f"guild:{guild_id}:award-role:{award_id}")
+        role = next((item for item in roles if saved and int(item["id"]) == int(saved)
+                     and int(item["id"]) != guild_id and not item["managed"]
+                     and not int(item.get("permissions") or 0)), None)
+    else:
+        role = next((item for item in roles if item["name"].casefold() == award["name"].casefold() and not item["managed"]), None)
     if role is not None:
-        await _discord_api(
-            "DELETE", f"/guilds/{guild_id}/roles/{role['id']}", bot_token=_public_bot_token(),
-        )
+        await _discord_api("DELETE", f"/guilds/{guild_id}/roles/{role['id']}", bot_token=_public_bot_token())
+    if guild_id != state().settings.award_test_guild_id:
+        await state().cache.delete(f"guild:{guild_id}:award-role:{award_id}")
     deleted = await state().cache.delete_award_definition(guild_id, award_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="That award was not found.")
@@ -1929,12 +1980,12 @@ async def review_award_from_dashboard(guild_id: int, report_id: int, payload: Aw
                 guild_id, award["id"], result["user_id"], result["user_name"], result["citation"], user.id,
             )
             role_id = await _assign_discord_award_role(
-                guild_id, result["user_id"], award["name"], int(award["role_color"]),
+                guild_id, result["user_id"], award["name"], int(award["role_color"]), award_id=int(award["id"]),
             )
             if granted:
                 settings = await state().cache.award_settings(guild_id)
                 announcement_channel_id = settings.get("announcement_channel_id")
-                if not announcement_channel_id:
+                if not announcement_channel_id and guild_id == state().settings.award_test_guild_id:
                     channels = await _discord_guild_channels(guild_id)
                     announcement = next((item for item in channels if item["name"] == "award-announcements"), None)
                     announcement_channel_id = announcement["id"] if announcement else None
@@ -1966,11 +2017,11 @@ async def grant_award_from_dashboard(guild_id: int, payload: AwardGrantRequest,
     if not granted:
         raise HTTPException(status_code=409, detail="That member already has this award.")
     role_id = await _assign_discord_award_role(
-        guild_id, member["id"], award["name"], int(award["role_color"]),
+        guild_id, member["id"], award["name"], int(award["role_color"]), award_id=int(award["id"]),
     )
     settings = await state().cache.award_settings(guild_id)
     announcement_channel_id = settings.get("announcement_channel_id")
-    if not announcement_channel_id:
+    if not announcement_channel_id and guild_id == state().settings.award_test_guild_id:
         channels = await _discord_guild_channels(guild_id)
         announcement = next((item for item in channels if item["name"] == "award-announcements"), None)
         announcement_channel_id = announcement["id"] if announcement else None

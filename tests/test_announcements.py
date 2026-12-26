@@ -7,11 +7,13 @@ import discord
 import pytest
 
 
-def test_setup_button_only_in_testing_admin_panel():
+def test_development_button_is_separate_from_public_awards_and_reputation():
     from src.bot import NativeAdminView
     from src.guild_config import default_module_settings
     async def check():
-        assert 'Development Announcements' in [getattr(item, 'label', None) for item in NativeAdminView(default_module_settings(), awards_available=True).children]
+        assert 'Development Announcements' not in [getattr(item, 'label', None) for item in NativeAdminView(default_module_settings(), awards_available=True).children]
+        assert 'Development Announcements' in [getattr(item, 'label', None) for item in NativeAdminView(default_module_settings(), awards_available=True, development_available=True).children]
+        assert 'Award Setup' in [getattr(item, 'label', None) for item in NativeAdminView(default_module_settings(), awards_available=True).children]
         assert 'Reputation Setup' in [getattr(item, 'label', None) for item in NativeAdminView(default_module_settings(), awards_available=True).children]
         assert 'Reputation Setup' not in [getattr(item, 'label', None) for item in NativeAdminView(default_module_settings()).children]
         assert 'Development Announcements' not in [getattr(item, 'label', None) for item in NativeAdminView(default_module_settings()).children]
@@ -31,14 +33,18 @@ def test_reputation_enable_requires_reviewer_before_saving():
     asyncio.run(check())
 
 
-def test_reputation_setup_rejects_non_testing_server():
+def test_reputation_setup_allows_public_server_managers_not_members():
     from src.bot import ReputationAdminView, GameAssistBot
     async def check():
         bot = Mock(spec=GameAssistBot)
         bot.settings = SimpleNamespace(runtime_profile='public', award_test_guild_id=1)
+        member = Mock(spec=discord.Member)
+        member.guild_permissions = discord.Permissions(manage_guild=False)
         interaction = SimpleNamespace(client=bot, guild=SimpleNamespace(id=2), guild_id=2,
-                                      response=SimpleNamespace(send_message=AsyncMock()))
+                                      user=member, response=SimpleNamespace(send_message=AsyncMock()))
         assert not await ReputationAdminView().interaction_check(interaction)
+        member.guild_permissions = discord.Permissions(manage_guild=True)
+        assert await ReputationAdminView().interaction_check(interaction)
     asyncio.run(check())
 
 

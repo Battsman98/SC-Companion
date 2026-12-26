@@ -67,16 +67,15 @@ def test_management_panel_is_available_to_discord_server_managers() -> None:
     assert 'id="botManagementTabTemplate"' in html
     assert "setBotManagementVisibility(Boolean(currentUser.authenticated && currentUser.can_manage_bot))" in javascript
     assert 'api("/api/bot-management/guilds")' in javascript
-    assert "Save Setup" in javascript
-    assert "Save Features" in javascript
-    assert "Save Channels" in javascript
+    assert "Save Configuration" in javascript
+    assert "Create or Repair Enabled Channels" in javascript
     assert "Add SC Companion to Discord" in javascript
     assert "renderDiscordChannelPicker" in javascript
     assert "renderFeatureAssignmentsByCategory" in javascript
     assert 'channel.type === 4' in javascript
     assert 'class="discord-channel-category"' in javascript
     assert 'class="discord-server-category feature-assignment-category"' in javascript
-    assert "Feature Assignments by Category" in javascript
+    assert "Channel assignments" in javascript
     assert "No SC Companion features are currently assigned to this category." in javascript
     assert "data-award-assignment-channel" in javascript
     assert "data-award-panel-channel" in javascript
@@ -86,27 +85,12 @@ def test_management_panel_is_available_to_discord_server_managers() -> None:
     assert "data-reputation-activity-channel" in javascript
     assert 'name="auto_verify"' not in javascript
     assert "Automatically verify screenshots" not in javascript
-    assert "configured reviewer role for approval or denial" in javascript
-    assert "Create an award" in javascript
-    assert "Enable awards" not in javascript
-    assert "Where should awards be announced?" in javascript
-    assert "Create or Repair All Feature Channels" in javascript
-    assert "updateAllFeatureChannels" in javascript
-    assert "All enabled feature channels are being created or repaired" in javascript
-    assert "without consuming Discord role slots" in javascript
-    assert "all 32 current reputation ladders" in javascript
-    assert "matching SC Companion embed layout" in javascript
-    assert "Create reviewer role" in javascript
-    assert "Create manager role" in javascript
-    assert "SC Companion creates or reuses the Award Manager role." in javascript
-    assert "<code>/rep-submit</code>" in javascript
-    assert "Only this role, server administrators, and SC Companion can see applications." in javascript
-    assert "Private application queue configured." in javascript
-    assert "reputation-reviewer-row" in javascript
-    assert "Or choose an existing role" in javascript
-    assert 'data-enabled="${settings.enabled ? "true" : "false"}"' in javascript
-    assert "form.elements.enabled.checked" not in javascript.split("async function saveReputationSettings", 1)[1].split("async function editDashboardAward", 1)[0]
-    assert "form.elements.enabled.checked" not in javascript.split("async function saveAwardSettings", 1)[1].split("async function createDashboardAward", 1)[0]
+    assert "data-award-manager-role" in javascript
+    assert "data-award-create-role" in javascript
+    assert "data-reputation-reviewer-role" in javascript
+    assert "data-reputation-create-role" in javascript
+    assert "Screenshot submissions are private" in javascript
+    assert "data-reputation-feature-enabled" in javascript
     assert "/awards/channel" in javascript
     assert "data-award-feature-enabled" in javascript
     assert 'enabled: awardFeature.querySelector("[data-award-feature-enabled]").checked' in javascript
@@ -128,11 +112,13 @@ def test_management_panel_is_available_to_discord_server_managers() -> None:
     assert "award-status-badge" in javascript
     assert "form.elements.auto_grant" not in javascript
     assert 'data-award-review' in javascript
-    assert 'data-bot-management-tab="${key}"' in javascript
-    assert '["setup", "Setup"]' in javascript
-    assert '["features", "Features"]' in javascript
-    assert '["channels", "Channel Management"]' in javascript
-    assert '[["awards", "Awards"]]' in javascript
+    assert 'data-bot-management-tab="${key}"' not in javascript
+    assert 'role="tablist"' not in javascript.split("async function loadGuildBotConfiguration", 1)[1].split("function featureRoleOptions", 1)[0]
+    assert "bot-management-workspace" in javascript
+    assert 'id="bot-management-setup"' in javascript
+    assert 'id="bot-management-features"' in javascript
+    assert 'id="bot-management-channels"' in javascript
+    assert 'id="bot-management-awards"' in javascript
 
 
 def test_reputation_submissions_use_a_public_panel_and_private_review_queue() -> None:
@@ -209,7 +195,7 @@ def test_award_channel_creation_associates_the_new_channel(monkeypatch) -> None:
             }),
             save_award_settings=AsyncMock(),
         )
-        monkeypatch.setattr(web, "state", lambda: SimpleNamespace(cache=cache))
+        monkeypatch.setattr(web, "state", lambda: SimpleNamespace(cache=cache, settings=SimpleNamespace(award_test_guild_id=123)))
         monkeypatch.setattr(web, "_award_dashboard_manager", AsyncMock(return_value={"id": 123}))
         monkeypatch.setattr(web, "_discord_guild_channels", AsyncMock(return_value=[]))
 
@@ -262,7 +248,7 @@ def test_award_channel_repair_deletes_only_retired_channels_in_awards_category(m
             {"id": "904", "name": "award-announcements", "type": 0, "parent_id": "800"},
             {"id": "999", "name": "award-guidelines", "type": 0, "parent_id": "700"},
         ]
-        monkeypatch.setattr(web, "state", lambda: SimpleNamespace(cache=cache))
+        monkeypatch.setattr(web, "state", lambda: SimpleNamespace(cache=cache, settings=SimpleNamespace(award_test_guild_id=123)))
         monkeypatch.setattr(web, "_award_dashboard_manager", AsyncMock(return_value={"id": 123}))
         monkeypatch.setattr(web, "_discord_guild_channels", AsyncMock(return_value=channels))
         async def discord_response(method, path, *, bot_token, json_payload=None):
@@ -333,7 +319,7 @@ def test_deleting_award_removes_discord_role_before_database_record(monkeypatch)
             delete_award_definition=AsyncMock(return_value=True),
         )
         discord_api = AsyncMock(return_value={})
-        monkeypatch.setattr(web, "state", lambda: SimpleNamespace(cache=cache))
+        monkeypatch.setattr(web, "state", lambda: SimpleNamespace(cache=cache, settings=SimpleNamespace(award_test_guild_id=123)))
         monkeypatch.setattr(web, "_award_dashboard_manager", AsyncMock(return_value={"id": 123}))
         monkeypatch.setattr(web, "_discord_guild_roles", AsyncMock(return_value=[
             {"id": 777, "name": "Service Award", "managed": False},
@@ -397,9 +383,11 @@ def test_channel_picker_preserves_category_relationships(monkeypatch) -> None:
         channel_id = 1533026212463775755
         cache = SimpleNamespace(
             guild_bot_settings=AsyncMock(return_value=None),
-            award_settings=AsyncMock(return_value=None),
+            award_settings=AsyncMock(return_value={"enabled": False}),
             award_definitions=AsyncMock(return_value=[]),
             pending_award_reports=AsyncMock(return_value=[]),
+            award_grants=AsyncMock(return_value=[]),
+            get=AsyncMock(return_value=None),
         )
         monkeypatch.setattr(web, "state", lambda: SimpleNamespace(
             cache=cache,
@@ -418,8 +406,12 @@ def test_channel_picker_preserves_category_relationships(monkeypatch) -> None:
             {"id": channel_id, "name": "general", "type": 0, "parent_id": category_id},
         ]))
 
+        monkeypatch.setattr(web, "_verify_live_guild_manager", AsyncMock())
+        monkeypatch.setattr(web, "_discord_guild_roles", AsyncMock(return_value=[]))
         result = await web.guild_bot_configuration(123, SimpleNamespace(id=99))
 
+        assert result["awards_available"] is True
+        assert result["development_announcements"] is None
         assert result["channels"][0]["id"] == str(category_id)
         assert result["channels"][1]["parent_id"] == str(category_id)
 

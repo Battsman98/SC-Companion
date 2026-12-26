@@ -1364,52 +1364,35 @@ async function loadGuildBotConfiguration(guildId) {
       return;
     }
     const setupMode = config.channel_setup_mode || "";
-    const managementSections = [
-      ["setup", "Setup"],
-      ["features", "Features"],
-      ["channels", "Channel Management"],
-      ...(config.awards_available ? [["awards", "Awards"]] : []),
-      ...(config.awards_available ? [["progress", "Progress Tracker"]] : []),
-    ];
-    outputs.botManagement.innerHTML = `<nav class="bot-management-tabs" role="tablist" aria-label="Bot management sections">
-      ${managementSections.map(([key, label]) => `<button type="button" role="tab" data-bot-management-tab="${key}" aria-controls="bot-management-${key}">${label}</button>`).join("")}
-    </nav>
+    outputs.botManagement.innerHTML = `<div class="bot-management-workspace">
     <form data-bot-management-form data-guild-id="${config.guild.id}">
-      <section id="bot-management-setup" class="bot-management-panel" data-bot-management-panel="setup" role="tabpanel">
-        <article class="bot-setup-guide" aria-labelledby="botSetupGuideTitle">
-          <p class="guide-kicker">START HERE</p><h3 id="botSetupGuideTitle">How to set up the bot</h3>
-          <p>You must have the <strong>Manage Server</strong> permission in Discord.</p>
-          <ol><li>Choose whether SC Companion should create its channels automatically.</li><li>Open <strong>Features</strong> and enable the tools your server will use.</li><li>For manual setup, open <strong>Channel Management</strong> and assign each feature.</li><li>Save the settings, then test the bot with <strong>/admin health</strong> in Discord.</li></ol>
-          <p class="form-note">Your choices apply only to ${escapeHtml(config.guild.name)}.</p>
-        </article>
-        <fieldset class="bot-setup-choice"><legend>How should channels be set up?</legend>
-        <label><input type="radio" name="channel_setup_mode" value="automatic" ${setupMode === "automatic" ? "checked" : ""} required><span><strong>Let the bot set up channels</strong><small>The bot makes a channel for each feature you turn on. It also adds command examples.</small></span></label>
-        <label><input type="radio" name="channel_setup_mode" value="manual" ${setupMode === "manual" ? "checked" : ""} required><span><strong>I will set up channels</strong><small>You choose the channel for each feature. Choose Any channel if it may work everywhere.</small></span></label>
+      <section id="bot-management-setup" class="bot-management-panel" data-bot-management-panel="setup">
+        <div class="section-heading"><h3>Set up SC Companion</h3><p>Configure ${escapeHtml(config.guild.name)} in one place. You need Manage Server permission. Choose how channels are created, enable features, assign destinations, then save.</p></div>
+        <fieldset class="bot-setup-choice"><legend>Channel setup</legend>
+        <label><input type="radio" name="channel_setup_mode" value="automatic" ${setupMode === "automatic" ? "checked" : ""} required><span><strong>Let the bot set up channels</strong><small>Create channels for enabled features and add command examples.</small></span></label>
+        <label><input type="radio" name="channel_setup_mode" value="manual" ${setupMode === "manual" ? "checked" : ""} required><span><strong>I will set up channels</strong><small>Choose the channel for each feature below.</small></span></label>
         </fieldset>
-        <div class="bot-management-actions"><button type="submit">Save Setup</button><span data-bot-management-status>${config.setup_source === "detected" ? "Existing Discord setup found. Review it before saving changes." : config.configured ? "Saved settings loaded." : "Choose a setup mode, then continue to Features."}</span></div>
       </section>
-      <section id="bot-management-features" class="bot-management-panel" data-bot-management-panel="features" role="tabpanel" hidden>
-        <div class="section-heading"><h3>Features</h3><p>Choose which SC Companion tools members can use in this server.</p></div>
+      <section id="bot-management-features" class="bot-management-panel" data-bot-management-panel="features">
+        <div class="section-heading"><h3>Features and permissions</h3><p>Choose the tools members can use in this server.</p></div>
         <div class="bot-module-list">
         ${config.modules.map((module) => `<div class="bot-feature-row" data-module-feature-key="${escapeAttribute(module.key)}">
           <label class="bot-module-copy"><input type="checkbox" data-module-enabled ${module.enabled ? "checked" : ""}><span><strong>${escapeHtml(module.label)}</strong><small>${escapeHtml(module.description)}</small><small class="bot-module-commands">Commands: ${(module.commands || []).map((command) => `<code>/${escapeHtml(command)}</code>`).join(" ")}</small>${module.detected_routes?.length ? `<small class="bot-detected-routes"><strong>Current Discord setup</strong>${module.detected_routes.map((route) => `<span><code>/${escapeHtml(route.command)}</code> → #${escapeHtml(route.channel_name)}</span>`).join("")}</small>` : ""}</span></label>
         </div>`).join("")}
-        ${renderDevelopmentAnnouncements(config)}
         ${config.awards_available ? renderAwardChannelFeature(config) : ""}
         ${config.awards_available ? renderReputationFeature(config) : ""}
-        </div><div class="bot-management-actions"><button type="submit">Save Features</button><button type="button" data-update-feature-channels>Create or Repair All Feature Channels</button><span data-bot-management-status></span></div>
-      </section>
-      <section id="bot-management-channels" class="bot-management-panel" data-bot-management-panel="channels" role="tabpanel" hidden>
-        <div class="section-heading"><h3>Feature Assignments by Category</h3><p>Open a Discord category to change the SC Companion features assigned there. Moving a feature to a channel in another category takes effect after you save.</p></div>
         ${renderDevelopmentAnnouncements(config)}
-        ${renderFeatureAssignmentsByCategory(config)}
-        <div class="bot-management-actions"><button type="submit">Save Channels</button><span data-bot-management-status></span></div>
+        </div>
       </section>
+      <section id="bot-management-channels" class="bot-management-panel" data-bot-management-panel="channels">
+        <div class="section-heading"><h3>Channel assignments</h3><p>Choose destinations by Discord category, or let the bot create missing channels in automatic mode.</p></div>
+        ${renderFeatureAssignmentsByCategory(config)}
+      </section>
+      <div class="bot-management-actions bot-management-save"><button type="submit">Save Configuration</button><button type="button" data-update-feature-channels>Create or Repair Enabled Channels</button><span data-bot-management-status role="status">${config.setup_source === "detected" ? "Existing Discord setup found. Review before saving." : config.configured ? "Saved settings loaded." : "Choose a setup mode and enable the tools you want."}</span></div>
     </form>
-    ${config.awards_available ? `<section id="bot-management-awards" class="bot-management-panel" data-bot-management-panel="awards" role="tabpanel" hidden>${renderAwardManagement(config)}</section>` : ""}`;
-    if (config.awards_available) outputs.botManagement.insertAdjacentHTML("beforeend", `<section id="bot-management-progress" class="bot-management-panel" data-bot-management-panel="progress" role="tabpanel" hidden>${renderReputationManagement(config)}</section>`);
+    ${config.awards_available ? `<section id="bot-management-awards" class="bot-management-panel" data-bot-management-panel="awards">${renderAwardManagement(config)}</section>` : ""}
+    </div>`;
     outputs.botManagement.querySelectorAll("[data-development-create]").forEach((button) => button.addEventListener("click", setupDevelopmentAnnouncements));
-    initializeBotManagementTabs();
     outputs.botManagement.querySelector("[data-bot-management-form]")?.addEventListener("submit", saveGuildBotConfiguration);
     const managementForm = outputs.botManagement.querySelector("[data-bot-management-form]");
     bindDiscordChannelPickers(managementForm);
@@ -1422,8 +1405,6 @@ async function loadGuildBotConfiguration(guildId) {
     };
     managementForm.querySelectorAll('[name="channel_setup_mode"]').forEach((radio) => radio.addEventListener("change", updateChannelMode));
     updateChannelMode();
-    outputs.botManagement.querySelector("[data-award-settings-form]")?.addEventListener("submit", saveAwardSettings);
-    outputs.botManagement.querySelector("[data-reputation-settings-form]")?.addEventListener("submit", saveReputationSettings);
     outputs.botManagement.querySelector("[data-update-feature-channels]")?.addEventListener("click", updateAllFeatureChannels);
     const awardCreateForm = outputs.botManagement.querySelector("[data-award-create-form]");
     awardCreateForm?.addEventListener("submit", createDashboardAward);
@@ -1454,37 +1435,26 @@ async function loadGuildBotConfiguration(guildId) {
   }
 }
 
+function featureRoleOptions(config, selected, emptyLabel) {
+  return [`<option value="">${escapeHtml(emptyLabel)}</option>`, ...(config.awards?.roles || []).map((role) =>
+    `<option value="${escapeAttribute(role.id)}" ${String(selected || "") === String(role.id) ? "selected" : ""}>${escapeHtml(role.name)}</option>`)].join("");
+}
+
 function renderAwardChannelFeature(config) {
   const settings = config.awards?.settings || {};
-  const channelId = String(config.awards?.settings?.announcement_channel_id || "");
-  const channel = config.channels.find((item) => String(item.id) === channelId);
-  return `<div class="bot-feature-row award-channel-feature" data-award-feature data-manager-role-id="${escapeAttribute(settings.manager_role_id || "")}" data-announcement-channel-id="${escapeAttribute(settings.announcement_channel_id || "")}">
-    <label class="bot-module-copy"><input type="checkbox" data-award-feature-enabled ${settings.enabled ? "checked" : ""}><span><strong>Awards</strong><small>Contract-based and custom recognition with manager review and Discord announcements.</small><small data-award-channel-current>${channel ? `Current announcement channel: #${escapeHtml(channel.name)}` : "No awards category is associated yet."}</small></span></label>
+  const channel = config.channels.find((item) => String(item.id) === String(settings.announcement_channel_id || ""));
+  return `<div class="bot-feature-row award-channel-feature" data-award-feature data-announcement-channel-id="${escapeAttribute(settings.announcement_channel_id || "")}">
+    <label class="bot-module-copy"><input type="checkbox" data-award-feature-enabled ${settings.enabled ? "checked" : ""}><span><strong>Awards</strong><small>Custom recognition and tracked achievements with manager review. Use <code>/award</code> or the Award Panel.</small><small>${channel ? `Announcements: #${escapeHtml(channel.name)}` : "No announcement channel assigned."}</small>${settings.setup_error ? `<small role="status">${escapeHtml(settings.setup_error)}</small>` : ""}</span></label>
+    <div class="bot-feature-settings"><label>Award manager role<select data-award-manager-role>${featureRoleOptions(config, settings.manager_role_id, "Server owner only")}</select></label><label class="award-toggle"><input type="checkbox" data-award-create-role> Create or reuse Award Manager role</label></div>
   </div>`;
 }
 
 function renderReputationFeature(config) {
   const settings = config.reputation || {};
-  return `<div class="bot-feature-row" data-reputation-feature data-reviewer-role-id="${escapeAttribute(settings.reviewer_role_id || "")}">
-    <label class="bot-module-copy"><input type="checkbox" data-reputation-feature-enabled ${settings.enabled ? "checked" : ""}><span><strong>Reputation Progress Tracker</strong><small><code>/activity</code> always shows server membership time and the current month's messages, voice time, and active days—even without reputation. <code>/rep</code> adds all approved reputation ladders in the matching SC Companion embed layout.</small><small>Screenshot applications stay private for reviewers. ${settings.submission_channel_id ? "Private application queue configured." : "No private application queue is associated yet."}</small></span></label>
+  return `<div class="bot-feature-row" data-reputation-feature>
+    <label class="bot-module-copy"><input type="checkbox" data-reputation-feature-enabled ${settings.enabled ? "checked" : ""}><span><strong>Reputation Progress Tracker</strong><small><code>/activity</code> shows membership and monthly activity. <code>/rep</code> adds approved reputation ranks. Screenshot submissions are private.</small><small>${settings.submission_channel_id ? "Review queue assigned." : "No private review queue assigned."}</small>${settings.setup_error ? `<small role="status">${escapeHtml(settings.setup_error)}</small>` : ""}</span></label>
+    <div class="bot-feature-settings"><label>Reputation reviewer role<select data-reputation-reviewer-role>${featureRoleOptions(config, settings.reviewer_role_id, "Choose a reviewer role")}</select></label><label class="award-toggle"><input type="checkbox" data-reputation-create-role> Create or reuse Reputation Reviewer role</label><small>In manual mode, assign a dedicated review channel that denies @everyone view access and allows the reviewer role and bot.</small></div>
   </div>`;
-}
-
-function renderReputationManagement(config) {
-  const settings = config.reputation || {};
-  const roles = config.awards?.roles || [];
-  const options = ['<option value="">Choose a reviewer role...</option>', ...roles.map((role) => `<option value="${role.id}" ${String(settings.reviewer_role_id || "") === String(role.id) ? "selected" : ""}>${escapeHtml(role.name)}</option>`)].join("");
-  return `<section class="bot-award-management" data-reputation-management data-guild-id="${config.guild.id}" data-enabled="${settings.enabled ? "true" : "false"}">
-    <div class="section-heading"><p class="guide-kicker">TESTING DISCORD</p><h3>Reputation Progress Tracker</h3><p><code>/activity</code> works without reputation and shows how long a member has been in the Discord plus the current month's message count, voice time, and active days. SC Companion also stores approved ranks for all 32 current reputation ladders without consuming Discord role slots. Members submit proof through the application panel or <code>/rep-submit</code>, and <code>/rep</code> generates the combined activity and reputation embed on demand.</p></div>
-    <form data-reputation-settings-form class="tool-card award-form reputation-settings-form">
-      <div class="reputation-reviewer-row">
-        <label class="award-toggle reputation-role-toggle"><input type="checkbox" name="auto_create_role"><span><strong>Create reviewer role</strong><small>SC Companion creates or reuses the Reputation Reviewer role.</small></span></label>
-        <label class="reputation-role-field"><span>Or choose an existing role</span><select name="reviewer_role_id">${options}</select><small>Only this role, server administrators, and SC Companion can see applications.</small></label>
-      </div>
-      <p class="form-note">Every screenshot is sent privately to the configured reviewer role for approval or denial.</p>
-      <div class="award-form-actions"><button type="submit">Save Progress Tracker</button><span class="form-note" data-reputation-status></span></div>
-    </form>
-  </section>`;
 }
 
 function guildBotConfigurationPayload(form) {
@@ -1507,7 +1477,7 @@ async function updateAllFeatureChannels(event) {
   const status = button.parentElement.querySelector("[data-bot-management-status]");
   const payload = guildBotConfigurationPayload(form);
   if (payload.channel_setup_mode !== "automatic") {
-    status.textContent = "Choose “Let the bot set up channels” on the Setup tab first.";
+    status.textContent = "Choose “Let the bot set up channels” first.";
     return;
   }
   status.textContent = "Saving features and repairing all enabled channels...";
@@ -1521,8 +1491,10 @@ async function updateAllFeatureChannels(event) {
         method: "PUT",
         body: {
           enabled: awardsEnabled,
-          manager_role_id: awardFeature.dataset.managerRoleId || null,
-          announcement_channel_id: awardFeature.dataset.announcementChannelId || null,
+          manager_role_id: awardFeature.querySelector("[data-award-manager-role]").value || null,
+          auto_create_role: awardFeature.querySelector("[data-award-create-role]").checked,
+          panel_channel_id: form.querySelector("[data-award-panel-channel]")?.value || null,
+          announcement_channel_id: form.querySelector("[data-award-assignment-channel]")?.value || null,
         },
       });
       if (awardsEnabled) {
@@ -1532,11 +1504,16 @@ async function updateAllFeatureChannels(event) {
     const reputationFeature = form.querySelector("[data-reputation-feature]");
     if (reputationFeature) {
       const enabled = reputationFeature.querySelector("[data-reputation-feature-enabled]").checked;
-      await api(`/api/bot-management/guilds/${encodeURIComponent(form.dataset.guildId)}/reputation/settings`, { method: "PUT", body: { enabled, reviewer_role_id: reputationFeature.dataset.reviewerRoleId || null, auto_create_role: false } });
-      if (enabled) await api(`/api/bot-management/guilds/${encodeURIComponent(form.dataset.guildId)}/reputation/channels`, { method: "POST" });
+      await api(`/api/bot-management/guilds/${encodeURIComponent(form.dataset.guildId)}/reputation/settings`, { method: "PUT", body: { enabled, reviewer_role_id: reputationFeature.querySelector("[data-reputation-reviewer-role]").value || null,
+        application_channel_id: form.querySelector("[data-reputation-application-channel]")?.value || null,
+        submission_channel_id: form.querySelector("[data-reputation-submission-channel]")?.value || null,
+        activity_channel_id: form.querySelector("[data-reputation-activity-channel]")?.value || null,
+        auto_create_role: reputationFeature.querySelector("[data-reputation-create-role]").checked } });
+      if (enabled && (reputationFeature.querySelector("[data-reputation-reviewer-role]").value || reputationFeature.querySelector("[data-reputation-create-role]").checked)) await api(`/api/bot-management/guilds/${encodeURIComponent(form.dataset.guildId)}/reputation/channels`, { method: "POST" });
     }
-    status.textContent = "All enabled feature channels are being created or repaired. Discord may take up to one minute to finish.";
     await loadGuildBotConfiguration(form.dataset.guildId);
+    const updatedStatus = outputs.botManagement.querySelector("[data-bot-management-status]");
+    if (updatedStatus) updatedStatus.textContent = "All enabled feature channels are being created or repaired. Discord may take up to one minute to finish.";
   } catch (error) {
     status.textContent = error.message;
   } finally {
@@ -1565,7 +1542,8 @@ async function saveGuildBotConfiguration(event) {
         method: "PUT",
         body: {
           enabled: awardFeature.querySelector("[data-award-feature-enabled]").checked,
-          manager_role_id: awardFeature.dataset.managerRoleId || null,
+          manager_role_id: awardFeature.querySelector("[data-award-manager-role]").value || null,
+          auto_create_role: awardFeature.querySelector("[data-award-create-role]").checked,
           panel_channel_id: form.querySelector("[data-award-panel-channel]")?.value || null,
           announcement_channel_id: assignmentChannel?.value || awardFeature.dataset.announcementChannelId || null,
         },
@@ -1576,39 +1554,19 @@ async function saveGuildBotConfiguration(event) {
       await api(`/api/bot-management/guilds/${encodeURIComponent(form.dataset.guildId)}/reputation/settings`, {
         method: "PUT",
         body: { enabled: reputationFeature.querySelector("[data-reputation-feature-enabled]").checked,
-          reviewer_role_id: reputationFeature.dataset.reviewerRoleId || null,
+          reviewer_role_id: reputationFeature.querySelector("[data-reputation-reviewer-role]").value || null,
           application_channel_id: form.querySelector("[data-reputation-application-channel]")?.value || null,
           submission_channel_id: form.querySelector("[data-reputation-submission-channel]")?.value || null,
           activity_channel_id: form.querySelector("[data-reputation-activity-channel]")?.value || null,
-          auto_create_role: false },
+          auto_create_role: reputationFeature.querySelector("[data-reputation-create-role]").checked },
       });
     }
-    status.textContent = channelSetupMode === "automatic" ? "Settings saved. The bot will make the channels shortly." : "Bot settings saved.";
+    await loadGuildBotConfiguration(form.dataset.guildId);
+    const updatedStatus = outputs.botManagement.querySelector("[data-bot-management-status]");
+    if (updatedStatus) updatedStatus.textContent = channelSetupMode === "automatic" ? "Settings saved. Enabled channels will be created or repaired shortly." : "Configuration saved.";
   } catch (error) {
     status.textContent = error.message;
   }
-}
-
-let activeBotManagementSection = "setup";
-
-function initializeBotManagementTabs() {
-  const root = outputs.botManagement;
-  const available = [...root.querySelectorAll("[data-bot-management-tab]")].map((button) => button.dataset.botManagementTab);
-  if (!available.includes(activeBotManagementSection)) activeBotManagementSection = "setup";
-  const activate = (section) => {
-    activeBotManagementSection = section;
-    root.querySelectorAll("[data-bot-management-tab]").forEach((button) => {
-      const selected = button.dataset.botManagementTab === section;
-      button.classList.toggle("active", selected);
-      button.setAttribute("aria-selected", String(selected));
-      button.tabIndex = selected ? 0 : -1;
-    });
-    root.querySelectorAll("[data-bot-management-panel]").forEach((panel) => {
-      panel.hidden = panel.dataset.botManagementPanel !== section;
-    });
-  };
-  root.querySelectorAll("[data-bot-management-tab]").forEach((button) => button.addEventListener("click", () => activate(button.dataset.botManagementTab)));
-  activate(activeBotManagementSection);
 }
 
 function setAdminVisibility(canManageAdmin) {
@@ -2383,20 +2341,10 @@ function closeDiscordConsole() {
 function renderAwardManagement(config) {
   const awards = config.awards || { settings: {}, definitions: [], pending_reports: [], grants: [], roles: [] };
   const settings = awards.settings || {};
-  const roleOptions = ['<option value="">Server owner only</option>', ...(awards.roles || []).map((role) => `<option value="${role.id}" ${String(settings.manager_role_id || "") === String(role.id) ? "selected" : ""}>${escapeHtml(role.name)}</option>`)].join("");
-  const channelOptions = ['<option value="">No Discord announcements</option>', ...config.channels.filter((channel) => [0, 5].includes(channel.type)).map((channel) => `<option value="${channel.id}" ${String(settings.announcement_channel_id || "") === String(channel.id) ? "selected" : ""}>#${escapeHtml(channel.name)}</option>`)].join("");
   const definitions = awards.definitions || [];
   const activeAwards = definitions.filter((award) => award.active);
   return `<section class="bot-award-management" data-award-management data-guild-id="${config.guild.id}" data-enabled="${settings.enabled ? "true" : "false"}">
-    <div class="section-heading"><p class="guide-kicker">TESTING DISCORD</p><h3>Awards</h3><p>Create contract trackers and custom awards, review reports, and announce recipients in Discord.</p></div>
-    <form data-award-settings-form class="tool-card award-form"><div class="award-card-heading"><div><h4>Award settings</h4><p>Control who manages awards and where earned awards are announced.</p></div></div>
-      <div class="reputation-reviewer-row">
-        <label class="award-toggle reputation-role-toggle"><input type="checkbox" name="auto_create_role"><span><strong>Create manager role</strong><small>SC Companion creates or reuses the Award Manager role.</small></span></label>
-        <label class="reputation-role-field"><span>Or choose an existing role</span><select name="manager_role_id">${roleOptions}</select><small>The server owner always has access.</small></label>
-      </div>
-      <label><span>Where should awards be announced?</span><select name="announcement_channel_id">${channelOptions}</select><small>Create or repair the Awards category from the Features tab if needed.</small></label>
-      <div class="award-form-actions"><button type="submit">Save Award Settings</button><span class="form-note" data-award-status></span></div>
-    </form>
+    <div class="section-heading"><h3>Manage awards</h3><p>Create contract trackers and custom awards, review reports, and announce recipients. Settings and roles are configured above.</p></div>
     <details class="tool-card award-create-section award-create-disclosure">
       <summary><span class="award-create-summary"><span class="award-create-emblem" aria-hidden="true">🏅</span><span><span class="guide-kicker">AWARDS / NEW</span><strong>Create New Award</strong><small>Create an award as a custom recognition or requirement-based achievement.</small></span></span><span class="award-disclosure-chevron" aria-hidden="true">⌄</span></summary>
       <div class="award-create-layout">
@@ -2451,37 +2399,11 @@ async function awardDashboardRequest(form, path, method, body) {
   }
 }
 
-async function saveAwardSettings(event) {
-  event.preventDefault();
-  const form = event.currentTarget;
-  const section = form.closest("[data-award-management]");
-  await awardDashboardRequest(form, "/settings", "PUT", { enabled: section.dataset.enabled === "true", manager_role_id: form.elements.manager_role_id.value || null, announcement_channel_id: form.elements.announcement_channel_id.value || null, auto_create_role: form.elements.auto_create_role.checked });
-}
-
 async function createDashboardAward(event) {
   event.preventDefault();
   const form = event.currentTarget;
   const requirements = awardRequirements(form.elements.requirements.value);
   await awardDashboardRequest(form, "", "POST", { name: form.elements.title.value, description: form.elements.description.value, award_type: requirements.length ? "tracker" : "custom", requirements, role_color: form.elements.role_color.value });
-}
-
-async function saveReputationSettings(event) {
-  event.preventDefault();
-  const form = event.currentTarget;
-  const section = form.closest("[data-reputation-management]");
-  const status = form.querySelector("[data-reputation-status]");
-  status.textContent = "Saving...";
-  try {
-    const enabled = section.dataset.enabled === "true";
-    const result = await api(`/api/bot-management/guilds/${encodeURIComponent(section.dataset.guildId)}/reputation/settings`, { method: "PUT", body: { enabled, reviewer_role_id: form.elements.reviewer_role_id.value || null, auto_create_role: form.elements.auto_create_role.checked } });
-    const provisioning = enabled
-      ? await api(`/api/bot-management/guilds/${encodeURIComponent(section.dataset.guildId)}/reputation/channels`, { method: "POST" })
-      : null;
-    status.textContent = provisioning?.status === "pending"
-      ? provisioning.message
-      : result.reviewer_role_id ? "Progress Tracker saved and Discord channels are ready." : "Choose a reviewer role or let SC Companion create one.";
-    await loadGuildBotConfiguration(section.dataset.guildId);
-  } catch (error) { status.textContent = error.message; }
 }
 
 async function editDashboardAward(event) {
