@@ -1636,6 +1636,23 @@ class GameAssistBot(commands.Bot):
         if not await self.apply_discord_setup(guild):
             return False
         if guild.id == self.settings.award_test_guild_id:
+            for name in ("award", "reputation"):
+                request_key = f"guild:{guild.id}:{name}-setup-requested"
+                if not await self.cache.get(request_key):
+                    continue
+                try:
+                    if name == "award":
+                        award = await self.cache.award_settings(guild.id)
+                        if award["enabled"]:
+                            await self.repair_pilot_award_channels(guild, award.get("configured_by") or guild.owner_id)
+                    else:
+                        await self.ensure_reputation_submission_channels(guild)
+                    await self.cache.delete(request_key)
+                    await self.cache.delete(f"guild:{guild.id}:{name}-setup-error")
+                except (discord.HTTPException, RuntimeError):
+                    await self.cache.set(f"guild:{guild.id}:{name}-setup-error",
+                                         "Channel setup could not finish. Check channel and role permissions and retry.", 315360000)
+                    logging.exception("Optional %s pilot setup failed for guild %s", name, guild.id)
             needs_activity_channel_repair = (
                 discord.utils.find(lambda item: item.name == "rep-progress", guild.text_channels) is not None
                 or discord.utils.find(lambda item: item.name == "activity", guild.text_channels) is None
@@ -4223,6 +4240,49 @@ class GameAssistBot(commands.Bot):
             except (discord.HTTPException, RuntimeError):
                 await self.cache.set(status_key, "Channel setup could not finish. Check channel and role permissions and retry.", 315360000)
                 logging.exception("Optional %s setup failed for guild %s", name, guild.id)
+
+    async def repair_pilot_award_channels(self, guild: discord.Guild, configured_by: int) -> discord.TextChannel:
+        """Keep the existing testing-server migration confined to that server."""
+        if guild.id != self.settings.award_test_guild_id:
+            raise RuntimeError("Pilot award repair is restricted to the testing Discord.")
+        category = discord.utils.find(
+            lambda item: item.name.casefold() in {"🏆 awards".casefold(), "🏆 awards & progress".casefold()},
+            guild.categories,
+        )
+        if category is None:
+            category = await guild.create_category(
+                "🏆 AWARDS", reason="SC Companion award system setup"
+            )
+        elif category.name != "🏆 AWARDS":
+            await category.edit(name="🏆 AWARDS", reason="Separate awards from reputation progress")
+        for retired in [
+            item for item in category.channels
+            if item.name in {"award-guidelines", "award-progress-tracker"}
+        ]:
+            with suppress(discord.NotFound, discord.Forbidden, discord.HTTPException):
+                await retired.delete(reason="Remove retired award category channel")
+        channel_specs = (
+            ("award-panel", "Browse, create, and submit SC Companion awards."),
+            ("award-announcements", "SC Companion award recipient announcements and recognition."),
+        )
+        award_channels: dict[str, discord.TextChannel] = {}
+        for name, topic in channel_specs:
+            aliases = {name, "awards"} if name == "award-announcements" else {name, "award-list-criteria"}
+            channel = discord.utils.find(lambda item: item.name in aliases, guild.text_channels)
+            if channel is None:
+                channel = await guild.create_text_channel(
+                    name, category=category, topic=topic, reason="SC Companion award system setup"
+                )
+            elif channel.category_id != category.id or channel.name != name:
+                await channel.edit(name=name, category=category, topic=topic, reason="SC Companion award system repair")
+            award_channels[name] = channel
+        channel = award_channels["award-announcements"]
+        settings = await self.cache.award_settings(guild.id)
+        await self.cache.save_award_settings(
+            guild.id, settings["enabled"], settings.get("manager_role_id"), configured_by, channel.id
+        )
+        await self.ensure_award_panel(guild)
+        return channel
 
     async def remove_retired_award_channels(self, guild: discord.Guild) -> None:
         """Remove channels retired from the testing guild's Awards category."""
@@ -7733,17 +7793,17 @@ def build_bot_setup_guide_embed() -> discord.Embed:
     )
     embed.add_field(
         name="2. Choose channel setup",
-        value="Choose **Let the bot set up channels** or **I will set up channels**. The bot asks this before you pick features.",
+        value="Choose **Automatic** or **Manual** in Channel setup.",
         inline=False,
     )
     embed.add_field(
         name="3. Pick the features",
-        value="Open **Choose enabled features**. Check each feature you want. Remove the check from a feature you do not want. Then save your choice.",
+        value="Use the enabled-features selector. Awards and Reputation can be enabled there too; select or create any required manager roles.",
         inline=False,
     )
     embed.add_field(
         name="4. Finish and test",
-        value=("For manual setup, select **Next: Assign Channels** and choose a channel for each feature. "
+        value=("For manual setup, choose each destination in Channel assignments. Select **Save settings** or **Save & repair**. "
                f"Then type `{admin_command_path('health')}` and try one enabled command."),
         inline=False,
     )
@@ -8085,8 +8145,8 @@ class AwardManagerRoleSelect(discord.ui.RoleSelect):
         if not isinstance(bot, GameAssistBot) or interaction.guild is None or not _award_features_available(interaction, bot):
             await interaction.response.send_message("Awards are only available in a server using SC Companion.", ephemeral=True)
             return
-        if interaction.guild.owner_id != interaction.user.id:
-            await interaction.response.send_message("Only the server owner can change the award manager role.", ephemeral=True)
+        if not _can_configure_optional_features(interaction, bot):
+            await interaction.response.send_message("You need Manage Server permission to change the award manager role.", ephemeral=True)
             return
         if self.values[0].is_default() or self.values[0].managed:
             await interaction.response.send_message("Choose a dedicated unmanaged award-manager role.", ephemeral=True)
@@ -8106,8 +8166,8 @@ class AwardAnnouncementChannelSelect(discord.ui.ChannelSelect):
 
     async def callback(self, interaction: discord.Interaction) -> None:
         bot = interaction.client
-        if not isinstance(bot, GameAssistBot) or interaction.guild is None or not await _can_manage_awards(interaction, bot):
-            await interaction.response.send_message("Only the server owner or award manager can set this channel.", ephemeral=True)
+        if not isinstance(bot, GameAssistBot) or interaction.guild is None or not _can_configure_optional_features(interaction, bot):
+            await interaction.response.send_message("You need Manage Server permission to set this channel.", ephemeral=True)
             return
         settings = await bot.cache.award_settings(interaction.guild.id)
         channel = self.values[0]
@@ -8131,8 +8191,8 @@ class AwardAdminView(discord.ui.View):
         if not isinstance(bot, GameAssistBot) or interaction.guild is None or not _award_features_available(interaction, bot):
             await interaction.response.send_message("Awards are only available in a server using SC Companion.", ephemeral=True)
             return
-        if interaction.guild.owner_id != interaction.user.id:
-            await interaction.response.send_message("Only the server owner can enable or disable awards.", ephemeral=True)
+        if not _can_configure_optional_features(interaction, bot):
+            await interaction.response.send_message("You need Manage Server permission to enable or disable awards.", ephemeral=True)
             return
         settings = await bot.cache.award_settings(interaction.guild.id)
         await bot.cache.save_award_settings(
@@ -8151,8 +8211,8 @@ class AwardAdminView(discord.ui.View):
         if not isinstance(bot, GameAssistBot) or interaction.guild is None or not _award_features_available(interaction, bot):
             await interaction.response.send_message("Awards are only available in a server using SC Companion.", ephemeral=True)
             return
-        if interaction.guild.owner_id != interaction.user.id:
-            await interaction.response.send_message("Only the server owner can create the award manager role.", ephemeral=True)
+        if not _can_configure_optional_features(interaction, bot):
+            await interaction.response.send_message("You need Manage Server permission to create the award manager role.", ephemeral=True)
             return
         if interaction.guild.me is None or not interaction.guild.me.guild_permissions.manage_roles:
             await interaction.response.send_message("SC Companion needs Manage Roles permission first.", ephemeral=True)
@@ -8177,8 +8237,8 @@ class AwardAdminView(discord.ui.View):
     async def create_channel(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         del button
         bot = interaction.client
-        if not isinstance(bot, GameAssistBot) or interaction.guild is None or not await _can_manage_awards(interaction, bot):
-            await interaction.response.send_message("Only the server owner or award manager can create this category.", ephemeral=True)
+        if not isinstance(bot, GameAssistBot) or interaction.guild is None or not _can_configure_optional_features(interaction, bot):
+            await interaction.response.send_message("You need Manage Server permission to create this category.", ephemeral=True)
             return
         if interaction.guild.me is None or not interaction.guild.me.guild_permissions.manage_channels:
             await interaction.response.send_message("SC Companion needs Manage Channels permission first.", ephemeral=True)
@@ -8193,45 +8253,9 @@ class AwardAdminView(discord.ui.View):
             await bot.cache.request_public_discord_setup(interaction.guild.id)
             await interaction.followup.send("Awards channel and panel setup queued.", ephemeral=True)
             return
-        category = discord.utils.find(
-            lambda item: item.name.casefold() in {"🏆 awards".casefold(), "🏆 awards & progress".casefold()},
-            interaction.guild.categories,
-        )
-        if category is None:
-            category = await interaction.guild.create_category(
-                "🏆 AWARDS", reason="SC Companion award system setup"
-            )
-        elif category.name != "🏆 AWARDS":
-            await category.edit(name="🏆 AWARDS", reason="Separate awards from reputation progress")
-        for retired in [
-            item for item in category.channels
-            if item.name in {"award-guidelines", "award-progress-tracker"}
-        ]:
-            with suppress(discord.NotFound, discord.Forbidden, discord.HTTPException):
-                await retired.delete(reason="Remove retired award category channel")
-        channel_specs = (
-            ("award-panel", "Browse, create, and submit SC Companion awards."),
-            ("award-announcements", "SC Companion award recipient announcements and recognition."),
-        )
-        award_channels: dict[str, discord.TextChannel] = {}
-        for name, topic in channel_specs:
-            aliases = {name, "awards"} if name == "award-announcements" else {name, "award-list-criteria"}
-            channel = discord.utils.find(lambda item: item.name in aliases, interaction.guild.text_channels)
-            if channel is None:
-                channel = await interaction.guild.create_text_channel(
-                    name, category=category, topic=topic, reason="SC Companion award system setup"
-                )
-            elif channel.category_id != category.id or channel.name != name:
-                await channel.edit(name=name, category=category, topic=topic, reason="SC Companion award system repair")
-            award_channels[name] = channel
-        channel = award_channels["award-announcements"]
-        settings = await bot.cache.award_settings(interaction.guild.id)
-        await bot.cache.save_award_settings(
-            interaction.guild.id, settings["enabled"], settings.get("manager_role_id"), interaction.user.id, channel.id
-        )
-        await bot.ensure_award_panel(interaction.guild)
+        channel = await bot.repair_pilot_award_channels(interaction.guild, interaction.user.id)
         await interaction.response.send_message(
-            f"Created or repaired {category.name} and set announcements to {channel.mention}.", ephemeral=True
+            f"Awards category repaired and announcements set to {channel.mention}.", ephemeral=True
         )
 
     @discord.ui.button(label="Back", style=discord.ButtonStyle.secondary, row=0)
@@ -8441,6 +8465,10 @@ async def respond_with_admin_panel(interaction: discord.Interaction) -> None:
         await interaction.response.send_message(
             "Only a server owner or member with Manage Server permission can open this panel.", ephemeral=True
         )
+        return
+    if bot.settings.runtime_profile == "public":
+        from src.setup_panel import UnifiedAdminPanel
+        await interaction.response.send_message(view=await UnifiedAdminPanel.open(interaction), ephemeral=True)
         return
     stored = await bot.cache.guild_bot_settings(interaction.guild.id)
     modules = normalize_module_settings(stored.get("modules") if stored else None,
@@ -8714,6 +8742,13 @@ def _award_features_available(interaction: discord.Interaction, bot: "GameAssist
         bot.settings.runtime_profile == "public"
         and interaction.guild_id is not None
     )
+
+
+def _can_configure_optional_features(interaction: discord.Interaction, bot: "GameAssistBot") -> bool:
+    """Server managers may configure optional systems, not automatically grant awards."""
+    return bool(_award_features_available(interaction, bot) and interaction.guild is not None
+                and isinstance(interaction.user, discord.Member)
+                and (interaction.guild.owner_id == interaction.user.id or interaction.user.guild_permissions.manage_guild))
 
 
 async def _can_manage_awards(interaction: discord.Interaction, bot: "GameAssistBot") -> bool:
@@ -9715,8 +9750,8 @@ async def award_configure_command(interaction: discord.Interaction, enabled: boo
     if not isinstance(bot, GameAssistBot) or not _award_features_available(interaction, bot) or interaction.guild is None:
         await interaction.response.send_message("Awards are only available in a server using SC Companion.", ephemeral=True)
         return
-    if interaction.guild.owner_id != interaction.user.id:
-        await interaction.response.send_message("Only the server owner can configure award managers.", ephemeral=True)
+    if not _can_configure_optional_features(interaction, bot):
+        await interaction.response.send_message("You need Manage Server permission to configure award managers.", ephemeral=True)
         return
     existing = await bot.cache.award_settings(interaction.guild.id)
     if manager_role is not None and (manager_role.is_default() or manager_role.managed):

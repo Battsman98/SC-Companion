@@ -38,10 +38,10 @@ def test_award_requirements_are_named_deduplicated_and_limited() -> None:
     assert AWARD_CITATION_LIMIT == 280
 
 
-def test_award_commands_are_only_registered_to_the_configured_testing_guild() -> None:
+def test_award_commands_are_registered_globally_for_the_public_bot() -> None:
     setup_source = inspect.getsource(GameAssistBot.setup_hook)
-    assert "self.tree.add_command(award_group, guild=guild)" in setup_source
-    assert "award_group" not in setup_source.split("public_commands = (", 1)[1].split(")", 1)[0]
+    assert "self.tree.add_command(award_group, guild=guild)" not in setup_source
+    assert "award_group" in setup_source.split("public_commands = (", 1)[1].split(")", 1)[0]
     assert {command.name for command in award_group.commands} == {
         "configure", "create", "edit", "report", "queue", "review", "grant", "list", "profile",
     }

@@ -67,15 +67,17 @@ def test_management_panel_is_available_to_discord_server_managers() -> None:
     assert 'id="botManagementTabTemplate"' in html
     assert "setBotManagementVisibility(Boolean(currentUser.authenticated && currentUser.can_manage_bot))" in javascript
     assert 'api("/api/bot-management/guilds")' in javascript
-    assert "Save Configuration" in javascript
-    assert "Create or Repair Enabled Channels" in javascript
+    assert "Save Setup" in javascript
+    assert "Save Features" in javascript
+    assert "Save Channels" in javascript
+    assert "Create or Repair All Feature Channels" in javascript
     assert "Add SC Companion to Discord" in javascript
     assert "renderDiscordChannelPicker" in javascript
     assert "renderFeatureAssignmentsByCategory" in javascript
     assert 'channel.type === 4' in javascript
     assert 'class="discord-channel-category"' in javascript
     assert 'class="discord-server-category feature-assignment-category"' in javascript
-    assert "Channel assignments" in javascript
+    assert "Feature Assignments by Category" in javascript
     assert "No SC Companion features are currently assigned to this category." in javascript
     assert "data-award-assignment-channel" in javascript
     assert "data-award-panel-channel" in javascript
@@ -85,11 +87,10 @@ def test_management_panel_is_available_to_discord_server_managers() -> None:
     assert "data-reputation-activity-channel" in javascript
     assert 'name="auto_verify"' not in javascript
     assert "Automatically verify screenshots" not in javascript
-    assert "data-award-manager-role" in javascript
-    assert "data-award-create-role" in javascript
-    assert "data-reputation-reviewer-role" in javascript
-    assert "data-reputation-create-role" in javascript
-    assert "Screenshot submissions are private" in javascript
+    assert "data-award-settings-form" in javascript
+    assert "data-reputation-settings-form" in javascript
+    assert "auto_create_role" in javascript
+    assert "Screenshot applications stay private" in javascript
     assert "data-reputation-feature-enabled" in javascript
     assert "/awards/channel" in javascript
     assert "data-award-feature-enabled" in javascript
@@ -112,9 +113,10 @@ def test_management_panel_is_available_to_discord_server_managers() -> None:
     assert "award-status-badge" in javascript
     assert "form.elements.auto_grant" not in javascript
     assert 'data-award-review' in javascript
-    assert 'data-bot-management-tab="${key}"' not in javascript
-    assert 'role="tablist"' not in javascript.split("async function loadGuildBotConfiguration", 1)[1].split("function featureRoleOptions", 1)[0]
-    assert "bot-management-workspace" in javascript
+    assert 'data-bot-management-tab="${key}"' in javascript
+    assert 'role="tablist"' in javascript.split("async function loadGuildBotConfiguration", 1)[1].split("function renderAwardChannelFeature", 1)[0]
+    assert "initializeBotManagementTabs()" in javascript
+    assert 'id="bot-management-progress"' in javascript
     assert 'id="bot-management-setup"' in javascript
     assert 'id="bot-management-features"' in javascript
     assert 'id="bot-management-channels"' in javascript
