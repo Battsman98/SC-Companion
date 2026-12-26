@@ -308,10 +308,11 @@ def test_public_sc_companion_can_publish_examples_in_the_support_guild() -> None
 
 
 def test_bot_management_discovers_newly_owned_installed_guilds() -> None:
-    managed_source = inspect.getsource(manageable_bot_guilds)
+    from src.web import _management_guild_list
+    managed_source = inspect.getsource(_management_guild_list)
     authorization_source = inspect.getsource(_managed_guild)
 
-    assert "bot_guild_ids - configured_ids" in managed_source
+    assert "bot_guild_ids - considered_ids" in managed_source
     assert 'guild.get("owner_id")' in managed_source
     assert "configured_guilds.sort" in managed_source
     assert 'bot_guild.get("owner_id")' in authorization_source

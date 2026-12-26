@@ -198,7 +198,7 @@ def test_award_channel_creation_associates_the_new_channel(monkeypatch) -> None:
             save_award_settings=AsyncMock(),
         )
         monkeypatch.setattr(web, "state", lambda: SimpleNamespace(cache=cache, settings=SimpleNamespace(award_test_guild_id=123)))
-        monkeypatch.setattr(web, "_award_dashboard_manager", AsyncMock(return_value={"id": 123}))
+        monkeypatch.setattr(web, "_award_dashboard_manager", AsyncMock(return_value={"id": 123, "is_owner": True}))
         monkeypatch.setattr(web, "_discord_guild_channels", AsyncMock(return_value=[]))
 
         async def discord_response(method, path, *, bot_token, json_payload):
@@ -251,7 +251,7 @@ def test_award_channel_repair_deletes_only_retired_channels_in_awards_category(m
             {"id": "999", "name": "award-guidelines", "type": 0, "parent_id": "700"},
         ]
         monkeypatch.setattr(web, "state", lambda: SimpleNamespace(cache=cache, settings=SimpleNamespace(award_test_guild_id=123)))
-        monkeypatch.setattr(web, "_award_dashboard_manager", AsyncMock(return_value={"id": 123}))
+        monkeypatch.setattr(web, "_award_dashboard_manager", AsyncMock(return_value={"id": 123, "is_owner": True}))
         monkeypatch.setattr(web, "_discord_guild_channels", AsyncMock(return_value=channels))
         async def discord_response(method, path, *, bot_token, json_payload=None):
             del bot_token
@@ -322,7 +322,7 @@ def test_deleting_award_removes_discord_role_before_database_record(monkeypatch)
         )
         discord_api = AsyncMock(return_value={})
         monkeypatch.setattr(web, "state", lambda: SimpleNamespace(cache=cache, settings=SimpleNamespace(award_test_guild_id=123)))
-        monkeypatch.setattr(web, "_award_dashboard_manager", AsyncMock(return_value={"id": 123}))
+        monkeypatch.setattr(web, "_award_dashboard_manager", AsyncMock(return_value={"id": 123, "is_owner": True}))
         monkeypatch.setattr(web, "_discord_guild_roles", AsyncMock(return_value=[
             {"id": 777, "name": "Service Award", "managed": False},
         ]))
@@ -346,7 +346,7 @@ def test_award_settings_can_create_and_assign_a_manager_role(monkeypatch) -> Non
             save_award_settings=AsyncMock(), request_public_discord_setup=AsyncMock()
         )
         monkeypatch.setattr(web, "state", lambda: SimpleNamespace(cache=cache))
-        monkeypatch.setattr(web, "_award_dashboard_manager", AsyncMock(return_value={"id": 123}))
+        monkeypatch.setattr(web, "_award_dashboard_manager", AsyncMock(return_value={"id": 123, "is_owner": True}))
         monkeypatch.setattr(web, "_discord_guild_roles", AsyncMock(return_value=[]))
         monkeypatch.setattr(web, "_discord_guild_channels", AsyncMock(return_value=[]))
         discord_api = AsyncMock(return_value={"id": "456", "name": "Award Manager", "managed": False})
@@ -433,9 +433,9 @@ def test_existing_primary_mining_routes_are_discovered() -> None:
 def test_management_server_list_only_returns_installed_servers(monkeypatch) -> None:
     async def scenario() -> None:
         cache = SimpleNamespace(user_managed_guilds=AsyncMock(return_value=[
-            {"id": 101, "name": "Installed", "icon_url": None},
-            {"id": 202, "name": "Not Installed", "icon_url": None},
-        ]))
+            {"id": 101, "name": "Installed", "icon_url": None, "permissions": 0x20},
+            {"id": 202, "name": "Not Installed", "icon_url": None, "permissions": 0x20},
+        ]), guild_admin_access=AsyncMock(return_value=None))
         monkeypatch.setattr(web, "state", lambda: SimpleNamespace(cache=cache))
         monkeypatch.setattr(web, "_discord_bot_guild_ids", AsyncMock(return_value={101}))
         result = await web.manageable_bot_guilds(SimpleNamespace(id=99))
@@ -463,7 +463,7 @@ def test_management_api_saves_only_a_users_managed_guild(monkeypatch, tmp_path) 
             {"id": 123, "name": "Test Server", "icon_url": None, "permissions": 0x20, "owner": False}
         ])
         monkeypatch.setattr(web, "state", lambda: SimpleNamespace(cache=cache))
-        verify = AsyncMock()
+        verify = AsyncMock(return_value={"owner_id": "99", "name": "Test Server"})
         monkeypatch.setattr(web, "_verify_live_guild_manager", verify)
         monkeypatch.setattr(web, "_discord_guild_channels", AsyncMock(return_value=[{"id": 456, "name": "ships", "type": 0}]))
         user = SimpleNamespace(id=99, username="pilot")

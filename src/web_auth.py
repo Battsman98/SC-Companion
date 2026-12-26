@@ -46,6 +46,7 @@ class WebUser:
     can_manage_admin: bool
     auth_provider: str = "peep"
     managed_guilds: tuple[ManagedGuild, ...] = ()
+    guild_memberships: tuple[ManagedGuild, ...] = ()
 
 
 def discord_auth_configured(settings: Settings) -> bool:
@@ -151,15 +152,15 @@ async def fetch_web_user(settings: Settings, access_token: str, provider: str = 
         can_manage_admin=is_bot_manager or can_manage_admin_commands(settings, user_id, role_ids, permissions),
         auth_provider=provider,
         managed_guilds=tuple(
-            ManagedGuild(
-                id=int(guild["id"]),
-                name=str(guild.get("name") or "Discord Server"),
-                icon_url=_guild_icon_url(guild),
-                permissions=int(guild.get("permissions", "0")),
-                owner=bool(guild.get("owner")),
-            )
+            ManagedGuild(int(guild["id"]), str(guild.get("name") or "Discord Server"), _guild_icon_url(guild),
+                         int(guild.get("permissions", "0")), bool(guild.get("owner")))
             for guild in guild_payload
             if bool(guild.get("owner")) or has_manage_guild(int(guild.get("permissions", "0")))
+        ),
+        guild_memberships=tuple(
+            ManagedGuild(int(guild["id"]), str(guild.get("name") or "Discord Server"), _guild_icon_url(guild),
+                         int(guild.get("permissions", "0")), bool(guild.get("owner")))
+            for guild in guild_payload
         ),
     )
 

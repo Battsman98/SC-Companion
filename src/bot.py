@@ -1051,6 +1051,7 @@ class GameAssistBot(commands.Bot):
         self._activity_tracking_guilds: set[int] = set()
         self._reputation_submission_tasks: set[asyncio.Task] = set()
         self._shared_setup_locks: dict[int, asyncio.Lock] = {}
+        self._admin_access_locks: dict[int, asyncio.Lock] = {}
         self._shared_recovery_tasks: dict[int, asyncio.Task] = {}
         self._hub_last_recovery_monotonic = 0.0
         self._hub_incident_count = 0
@@ -1249,6 +1250,7 @@ class GameAssistBot(commands.Bot):
 
     async def on_guild_remove(self, guild: discord.Guild) -> None:
         self._activity_tracking_guilds.discard(guild.id)
+        self._admin_access_locks.pop(guild.id, None)
         await self.cache.record_guild_installation(guild.id, guild.name, guild.member_count, active=False)
         await self.cache.purge_guild_data(guild.id)
         logging.info("Removed saved configuration and server-owned data for uninstalled guild %s", guild.id)
@@ -7783,12 +7785,12 @@ def build_native_admin_embed(guild: discord.Guild, modules: dict[str, dict[str, 
 def build_bot_setup_guide_embed() -> discord.Embed:
     embed = discord.Embed(
         title="Set Up SC Companion",
-        description="You need the **Manage Server** permission. Follow these steps in the server where you want to use the bot.",
+        description="The server owner or a member with Manage Server starts setup. After selecting administrator roles, those roles configure the bot.",
         color=discord.Color.blurple(),
     )
     embed.add_field(
         name="1. Open the panel",
-        value=f"Type `{admin_command_path('panel')}`. Only server managers can see and change these settings.",
+        value=f"Type `{admin_command_path('panel')}`. Choose the roles that can configure SC Companion, or let the bot create its own admin role.",
         inline=False,
     )
     embed.add_field(
@@ -7824,11 +7826,11 @@ def build_bot_setup_guide_embed() -> discord.Embed:
 def build_first_run_setup_embed(*, can_manage_channels: bool = True) -> discord.Embed:
     embed = discord.Embed(
         title="Finish setting up SC Companion",
-        description=("Choose **Open Admin Panel** to configure features and channels, including optional Awards and Reputation. "
-                     f"Server managers can also type `{admin_command_path('panel')}` or use [sccompanion.org](https://sccompanion.org)."),
+        description=("Choose **Open Admin Panel** to select who can administer SC Companion first, then configure features and channels. "
+                     f"Server managers can also type `{admin_command_path('panel')}`."),
         color=discord.Color.blurple(),
     )
-    embed.add_field(name="What happens next?", value="Choose how channels are made, pick the features you want, and save.", inline=False)
+    embed.add_field(name="What happens next?", value="Select existing administrator roles or create an SC Companion Admin role. Then choose channels and features.", inline=False)
     if not can_manage_channels:
         embed.add_field(
             name="One permission is still needed",
@@ -7850,8 +7852,8 @@ class NativeAdminModuleSelect(discord.ui.Select):
 
     async def callback(self, interaction: discord.Interaction) -> None:
         bot = interaction.client
-        if not isinstance(bot, GameAssistBot) or interaction.guild is None or not _can_manage_admin_commands(interaction, bot.settings):
-            await interaction.response.send_message("You need Manage Server permission to change these settings.", ephemeral=True)
+        if not isinstance(bot, GameAssistBot) or interaction.guild is None or not await _can_manage_setup(interaction, bot):
+            await interaction.response.send_message("You do not have permission to change these settings.", ephemeral=True)
             return
         await interaction.response.defer()
         stored = await bot.cache.guild_bot_settings(interaction.guild.id)
@@ -7874,8 +7876,8 @@ class ChannelSetupChoiceView(discord.ui.View):
 
     async def save_choice(self, interaction: discord.Interaction, mode: str) -> None:
         bot = interaction.client
-        if not isinstance(bot, GameAssistBot) or interaction.guild is None or not _can_manage_admin_commands(interaction, bot.settings):
-            await interaction.response.send_message("You need Manage Server permission to choose channel setup.", ephemeral=True)
+        if not isinstance(bot, GameAssistBot) or interaction.guild is None or not await _can_manage_setup(interaction, bot):
+            await interaction.response.send_message("You do not have permission to choose channel setup.", ephemeral=True)
             return
         if (
             interaction.guild.me is None
@@ -8002,8 +8004,8 @@ class ManualChannelWizardView(discord.ui.View):
 
     async def save_selection(self, interaction: discord.Interaction, channel_id: int | None) -> None:
         bot = interaction.client
-        if not isinstance(bot, GameAssistBot) or interaction.guild is None or not _can_manage_admin_commands(interaction, bot.settings):
-            await interaction.response.send_message("You need Manage Server permission to assign channels.", ephemeral=True)
+        if not isinstance(bot, GameAssistBot) or interaction.guild is None or not await _can_manage_setup(interaction, bot):
+            await interaction.response.send_message("You do not have permission to assign channels.", ephemeral=True)
             return
         await interaction.response.defer()
         module_key, field_name = self.steps[self.step_index]
@@ -8046,8 +8048,8 @@ class ConfirmBotUninstallView(discord.ui.View):
     async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         del button
         bot = interaction.client
-        if not isinstance(bot, GameAssistBot) or interaction.guild is None or not _can_manage_admin_commands(interaction, bot.settings):
-            await interaction.response.send_message("You need Manage Server permission to uninstall the bot.", ephemeral=True)
+        if not isinstance(bot, GameAssistBot) or interaction.guild is None or not await _can_uninstall_bot(interaction, bot):
+            await interaction.response.send_message("Only the server owner can uninstall SC Companion.", ephemeral=True)
             return
         guild = interaction.guild
         stored = await bot.cache.guild_bot_settings(guild.id)
@@ -8145,8 +8147,8 @@ class AwardManagerRoleSelect(discord.ui.RoleSelect):
         if not isinstance(bot, GameAssistBot) or interaction.guild is None or not _award_features_available(interaction, bot):
             await interaction.response.send_message("Awards are only available in a server using SC Companion.", ephemeral=True)
             return
-        if not _can_configure_optional_features(interaction, bot):
-            await interaction.response.send_message("You need Manage Server permission to change the award manager role.", ephemeral=True)
+        if not await _can_configure_optional_features(interaction, bot):
+            await interaction.response.send_message("You need a configured SC Companion administrator role to change the award manager role.", ephemeral=True)
             return
         if self.values[0].is_default() or self.values[0].managed:
             await interaction.response.send_message("Choose a dedicated unmanaged award-manager role.", ephemeral=True)
@@ -8166,8 +8168,8 @@ class AwardAnnouncementChannelSelect(discord.ui.ChannelSelect):
 
     async def callback(self, interaction: discord.Interaction) -> None:
         bot = interaction.client
-        if not isinstance(bot, GameAssistBot) or interaction.guild is None or not _can_configure_optional_features(interaction, bot):
-            await interaction.response.send_message("You need Manage Server permission to set this channel.", ephemeral=True)
+        if not isinstance(bot, GameAssistBot) or interaction.guild is None or not await _can_configure_optional_features(interaction, bot):
+            await interaction.response.send_message("You need a configured SC Companion administrator role to set this channel.", ephemeral=True)
             return
         settings = await bot.cache.award_settings(interaction.guild.id)
         channel = self.values[0]
@@ -8191,8 +8193,8 @@ class AwardAdminView(discord.ui.View):
         if not isinstance(bot, GameAssistBot) or interaction.guild is None or not _award_features_available(interaction, bot):
             await interaction.response.send_message("Awards are only available in a server using SC Companion.", ephemeral=True)
             return
-        if not _can_configure_optional_features(interaction, bot):
-            await interaction.response.send_message("You need Manage Server permission to enable or disable awards.", ephemeral=True)
+        if not await _can_configure_optional_features(interaction, bot):
+            await interaction.response.send_message("You need a configured SC Companion administrator role to enable or disable awards.", ephemeral=True)
             return
         settings = await bot.cache.award_settings(interaction.guild.id)
         await bot.cache.save_award_settings(
@@ -8211,8 +8213,8 @@ class AwardAdminView(discord.ui.View):
         if not isinstance(bot, GameAssistBot) or interaction.guild is None or not _award_features_available(interaction, bot):
             await interaction.response.send_message("Awards are only available in a server using SC Companion.", ephemeral=True)
             return
-        if not _can_configure_optional_features(interaction, bot):
-            await interaction.response.send_message("You need Manage Server permission to create the award manager role.", ephemeral=True)
+        if not await _can_configure_optional_features(interaction, bot):
+            await interaction.response.send_message("You need a configured SC Companion administrator role to create the award manager role.", ephemeral=True)
             return
         if interaction.guild.me is None or not interaction.guild.me.guild_permissions.manage_roles:
             await interaction.response.send_message("SC Companion needs Manage Roles permission first.", ephemeral=True)
@@ -8237,8 +8239,8 @@ class AwardAdminView(discord.ui.View):
     async def create_channel(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         del button
         bot = interaction.client
-        if not isinstance(bot, GameAssistBot) or interaction.guild is None or not _can_configure_optional_features(interaction, bot):
-            await interaction.response.send_message("You need Manage Server permission to create this category.", ephemeral=True)
+        if not isinstance(bot, GameAssistBot) or interaction.guild is None or not await _can_configure_optional_features(interaction, bot):
+            await interaction.response.send_message("You need a configured SC Companion administrator role to create this category.", ephemeral=True)
             return
         if interaction.guild.me is None or not interaction.guild.me.guild_permissions.manage_channels:
             await interaction.response.send_message("SC Companion needs Manage Channels permission first.", ephemeral=True)
@@ -8290,11 +8292,9 @@ class ReputationAdminView(discord.ui.View):
     async def interaction_check(self, interaction: discord.Interaction):
         bot = interaction.client
         if (isinstance(bot, GameAssistBot) and interaction.guild is not None
-                and _award_features_available(interaction, bot)
-                and isinstance(interaction.user, discord.Member)
-                and interaction.user.guild_permissions.manage_guild):
+                and await _can_configure_optional_features(interaction, bot)):
             return True
-        await interaction.response.send_message("Reputation setup requires Manage Server in this Discord.", ephemeral=True)
+        await interaction.response.send_message("Reputation setup requires a configured SC Companion administrator role.", ephemeral=True)
         return False
 
     @discord.ui.button(label="Enable & Create / Repair", style=discord.ButtonStyle.primary)
@@ -8416,9 +8416,9 @@ class NativeAdminView(discord.ui.View):
 
     async def create_channels(self, interaction: discord.Interaction) -> None:
         bot = interaction.client
-        if not isinstance(bot, GameAssistBot) or interaction.guild is None or not _can_manage_admin_commands(interaction, bot.settings):
+        if not isinstance(bot, GameAssistBot) or interaction.guild is None or not await _can_manage_setup(interaction, bot):
             await interaction.response.send_message(
-                "You need Manage Server permission to create bot channels.", ephemeral=True
+                "You do not have permission to create bot channels.", ephemeral=True
             )
             return
         if interaction.guild.me is None or not interaction.guild.me.guild_permissions.manage_channels:
@@ -8461,14 +8461,23 @@ async def respond_with_admin_panel(interaction: discord.Interaction) -> None:
     if not isinstance(bot, GameAssistBot) or interaction.guild is None:
         await interaction.response.send_message("Bot is not fully initialized.", ephemeral=True)
         return
-    if not _can_manage_admin_commands(interaction, bot.settings):
-        await interaction.response.send_message(
-            "Only a server owner or member with Manage Server permission can open this panel.", ephemeral=True
-        )
-        return
     if bot.settings.runtime_profile == "public":
+        from src.setup_access import AdminAccessPanel, bootstrap_permitted, can_configure_public_bot
         from src.setup_panel import UnifiedAdminPanel
+        policy = await bot.cache.guild_admin_access(interaction.guild.id)
+        if policy is None:
+            if not bootstrap_permitted(interaction, None):
+                await interaction.response.send_message("A server owner or member with Manage Server permission must select the bot's administrator roles first.", ephemeral=True)
+                return
+            await interaction.response.send_message(view=AdminAccessPanel(interaction.guild, interaction.user.id, None), ephemeral=True)
+            return
+        if not await can_configure_public_bot(interaction, bot):
+            await interaction.response.send_message("You need one of the server's configured SC Companion administrator roles to open this panel.", ephemeral=True)
+            return
         await interaction.response.send_message(view=await UnifiedAdminPanel.open(interaction), ephemeral=True)
+        return
+    if not await _can_manage_setup(interaction, bot):
+        await interaction.response.send_message("You do not have permission to open this panel.", ephemeral=True)
         return
     stored = await bot.cache.guild_bot_settings(interaction.guild.id)
     modules = normalize_module_settings(stored.get("modules") if stored else None,
@@ -8504,11 +8513,26 @@ async def admin_panel_command(interaction: discord.Interaction) -> None:
     await respond_with_admin_panel(interaction)
 
 
+@admin_group.command(name="access", description="Choose which Discord roles can configure SC Companion.")
+@app_commands.guild_only()
+async def admin_access_command(interaction: discord.Interaction) -> None:
+    from src.setup_access import AdminAccessPanel, bootstrap_permitted
+    bot = interaction.client
+    if not isinstance(bot, GameAssistBot) or interaction.guild is None or bot.settings.runtime_profile != "public":
+        await interaction.response.send_message("This access panel is for the public SC Companion bot.", ephemeral=True)
+        return
+    policy = await bot.cache.guild_admin_access(interaction.guild.id)
+    if not bootstrap_permitted(interaction, policy):
+        await interaction.response.send_message("Only the server owner can change saved administrator roles.", ephemeral=True)
+        return
+    await interaction.response.send_message(view=AdminAccessPanel(interaction.guild, interaction.user.id, policy), ephemeral=True)
+
+
 @admin_group.command(name="guide", description="Show simple steps for setting up the bot.")
 async def admin_guide_command(interaction: discord.Interaction) -> None:
     bot = interaction.client
-    if not isinstance(bot, GameAssistBot) or not _can_manage_admin_commands(interaction, bot.settings):
-        await interaction.response.send_message("You need Manage Server permission to open the setup guide.", ephemeral=True)
+    if not isinstance(bot, GameAssistBot) or not await _can_manage_setup(interaction, bot):
+        await interaction.response.send_message("You need a configured SC Companion administrator role to open the setup guide.", ephemeral=True)
         return
     await interaction.response.send_message(embed=build_bot_setup_guide_embed(), ephemeral=True)
 
@@ -8516,8 +8540,8 @@ async def admin_guide_command(interaction: discord.Interaction) -> None:
 @admin_group.command(name="uninstall", description="Remove this server's bot setup before uninstalling the bot.")
 async def admin_uninstall_command(interaction: discord.Interaction) -> None:
     bot = interaction.client
-    if not isinstance(bot, GameAssistBot) or interaction.guild is None or not _can_manage_admin_commands(interaction, bot.settings):
-        await interaction.response.send_message("You need Manage Server permission to uninstall the bot.", ephemeral=True)
+    if not isinstance(bot, GameAssistBot) or interaction.guild is None or not await _can_uninstall_bot(interaction, bot):
+        await interaction.response.send_message("Only the server owner can uninstall SC Companion.", ephemeral=True)
         return
     await interaction.response.send_message(
         embed=build_uninstall_warning_embed(), view=ConfirmBotUninstallView(), ephemeral=True
@@ -8529,8 +8553,8 @@ async def admin_uninstall_command(interaction: discord.Interaction) -> None:
 async def admin_channel_command(interaction: discord.Interaction, module: str,
                                 channel: discord.TextChannel | None = None) -> None:
     bot = interaction.client
-    if not isinstance(bot, GameAssistBot) or interaction.guild is None or not _can_manage_admin_commands(interaction, bot.settings):
-        await interaction.response.send_message("You need Manage Server permission to change bot routing.", ephemeral=True)
+    if not isinstance(bot, GameAssistBot) or interaction.guild is None or not await _can_manage_setup(interaction, bot):
+        await interaction.response.send_message("You need a configured SC Companion administrator role to change bot routing.", ephemeral=True)
         return
     key = module.strip().casefold().replace(" ", "_")
     if key not in BOT_MODULES:
@@ -8596,7 +8620,7 @@ async def admin_channels_command(interaction: discord.Interaction) -> None:
     if not isinstance(bot, GameAssistBot):
         await interaction.response.send_message("Bot is not fully initialized.", ephemeral=True)
         return
-    if not _can_manage_admin_commands(interaction, bot.settings):
+    if not await _can_manage_setup(interaction, bot):
         await interaction.response.send_message("You do not have permission to view bot management details.", ephemeral=True)
         return
 
@@ -8615,7 +8639,7 @@ async def admin_health_command(interaction: discord.Interaction) -> None:
     if not isinstance(bot, GameAssistBot):
         await interaction.response.send_message("Bot is not fully initialized.", ephemeral=True)
         return
-    if not _can_manage_admin_commands(interaction, bot.settings):
+    if not await _can_manage_setup(interaction, bot):
         await interaction.response.send_message("You do not have permission to view bot management details.", ephemeral=True)
         return
 
@@ -8744,11 +8768,22 @@ def _award_features_available(interaction: discord.Interaction, bot: "GameAssist
     )
 
 
-def _can_configure_optional_features(interaction: discord.Interaction, bot: "GameAssistBot") -> bool:
-    """Server managers may configure optional systems, not automatically grant awards."""
-    return bool(_award_features_available(interaction, bot) and interaction.guild is not None
-                and isinstance(interaction.user, discord.Member)
-                and (interaction.guild.owner_id == interaction.user.id or interaction.user.guild_permissions.manage_guild))
+async def _can_manage_setup(interaction: discord.Interaction, bot: "GameAssistBot") -> bool:
+    if bot.settings.runtime_profile == "public":
+        from src.setup_access import can_configure_public_bot
+        return await can_configure_public_bot(interaction, bot)
+    return _can_manage_admin_commands(interaction, bot.settings)
+
+
+async def _can_uninstall_bot(interaction: discord.Interaction, bot: "GameAssistBot") -> bool:
+    if bot.settings.runtime_profile == "public":
+        return interaction.guild is not None and interaction.user.id == interaction.guild.owner_id
+    return _can_manage_admin_commands(interaction, bot.settings)
+
+
+async def _can_configure_optional_features(interaction: discord.Interaction, bot: "GameAssistBot") -> bool:
+    """Bot administrators may configure optional systems, not automatically grant awards."""
+    return _award_features_available(interaction, bot) and await _can_manage_setup(interaction, bot)
 
 
 async def _can_manage_awards(interaction: discord.Interaction, bot: "GameAssistBot") -> bool:
@@ -9750,8 +9785,8 @@ async def award_configure_command(interaction: discord.Interaction, enabled: boo
     if not isinstance(bot, GameAssistBot) or not _award_features_available(interaction, bot) or interaction.guild is None:
         await interaction.response.send_message("Awards are only available in a server using SC Companion.", ephemeral=True)
         return
-    if not _can_configure_optional_features(interaction, bot):
-        await interaction.response.send_message("You need Manage Server permission to configure award managers.", ephemeral=True)
+    if not await _can_configure_optional_features(interaction, bot):
+        await interaction.response.send_message("You need a configured SC Companion administrator role to configure award managers.", ephemeral=True)
         return
     existing = await bot.cache.award_settings(interaction.guild.id)
     if manager_role is not None and (manager_role.is_default() or manager_role.managed):

@@ -18,17 +18,21 @@ def run(coro):
 def make_context(*, manage_server=True, manage_roles=True, owner=False, pilot=False):
     member = Mock(spec=discord.Member)
     member.id = 10
-    member.roles = []
+    admin_role = Mock(spec=discord.Role)
+    admin_role.id, admin_role.name, admin_role.managed, admin_role.mention = 77, "Existing admin", False, "<@&77>"
+    admin_role.is_default.return_value = False
+    member.roles = [admin_role] if manage_server else []
     member.guild_permissions = discord.Permissions(manage_guild=manage_server)
     bot_member = SimpleNamespace(guild_permissions=discord.Permissions(manage_channels=True, manage_roles=manage_roles))
     guild = SimpleNamespace(id=20, name="Test Discord", owner_id=10 if owner else 11,
-                            me=bot_member, roles=[], get_role=lambda key: None, get_channel=lambda key: None,
+                            me=bot_member, roles=[admin_role], get_role=lambda key: admin_role if key == admin_role.id else None, get_channel=lambda key: None,
                             create_role=AsyncMock())
     bot = Mock(spec=GameAssistBot)
     bot.settings = SimpleNamespace(runtime_profile="public", discord_guild_id=1,
                                    award_test_guild_id=20 if pilot else 1, announcement_testing_only=True)
     bot._activity_tracking_guilds = set()
-    state = {}
+    bot._admin_access_locks = {}
+    state = {"access": {"role_ids": [77], "revision": "initial", "created_role_id": None, "configured_by": 11}}
     award = {"enabled": False, "manager_role_id": None, "announcement_channel_id": None}
     state["guild"] = {"channel_setup_mode": "manual", "modules": default_module_settings(False)}
 
@@ -41,7 +45,14 @@ def make_context(*, manage_server=True, manage_roles=True, owner=False, pilot=Fa
     async def set_cache(key, value, ttl):
         state[key] = value
 
-    bot.cache = SimpleNamespace(guild_bot_settings=AsyncMock(side_effect=lambda _: state["guild"]),
+    async def save_access(guild_id, role_ids, created_role_id, user_id, expected_revision):
+        if (state["access"] or {}).get("revision") != expected_revision:
+            return False
+        state["access"] = {"role_ids": role_ids, "created_role_id": created_role_id, "configured_by": user_id, "revision": "next"}
+        return True
+
+    bot.cache = SimpleNamespace(guild_admin_access=AsyncMock(side_effect=lambda _: state["access"]),
+                                save_guild_admin_access=AsyncMock(side_effect=save_access), guild_bot_settings=AsyncMock(side_effect=lambda _: state["guild"]),
                                 award_settings=AsyncMock(return_value=award), get=AsyncMock(side_effect=state.get),
                                 set=AsyncMock(side_effect=set_cache), save_guild_bot_settings=AsyncMock(side_effect=save_guild),
                                 save_award_settings=AsyncMock(side_effect=save_award), request_public_discord_setup=AsyncMock(),
@@ -83,7 +94,7 @@ def test_public_setup_opens_single_ephemeral_components_v2_message():
 def test_setup_authority_does_not_grant_award_manager_authority(manage, owner, expected):
     async def check():
         interaction, _ = make_context(manage_server=manage, owner=owner)
-        assert _can_configure_optional_features(interaction, interaction.client) is expected
+        assert await _can_configure_optional_features(interaction, interaction.client) is expected
         assert await _can_manage_awards(interaction, interaction.client) is owner
     run(check())
 
@@ -192,7 +203,7 @@ def test_merged_changes_keep_other_admins_settings_and_clear_manual_routes_on_au
 
 def test_pilot_layout_with_all_controls_and_errors_stays_under_discord_limit():
     async def check():
-        interaction, _ = make_context(pilot=True)
+        interaction, _ = make_context(pilot=True, owner=True)
         initial = await read_setup(interaction.client, interaction.guild)
         panel = UnifiedAdminPanel(interaction.guild, interaction.user.id, initial, optional=True, pilot=True,
                                   development=True, errors=["Awards: permission issue", "Reputation: permission issue"])

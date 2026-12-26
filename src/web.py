@@ -935,13 +935,14 @@ async def me(request: Request) -> dict[str, Any]:
             "login_provider": "sc_companion" if sc_companion_auth_configured(state().settings) else "peep",
         }
     managed_guilds = await state().cache.user_managed_guilds(user.id)
-    installed_guild_ids: set[int] = set()
-    if managed_guilds:
-        try:
-            installed_guild_ids = await _discord_bot_guild_ids()
-        except HTTPException:
-            logging.warning("Could not check installed Discord servers while loading the user panel")
-    can_manage_bot = any(guild["id"] in installed_guild_ids for guild in managed_guilds)
+    try:
+        # OAuth guild membership is a discovery hint. A saved role policy is
+        # always checked against the member's current Discord roles.
+        bot_guilds = await _management_guild_list(user.id, managed_guilds, discover_owners=False) if managed_guilds else []
+    except HTTPException:
+        logging.warning("Could not check installed Discord servers while loading the user panel")
+        bot_guilds = []
+    can_manage_bot = bool(bot_guilds)
     can_manage_admin = user.can_manage_admin
     if not can_manage_admin and state().settings.discord_guild_id:
         guild = await _discord_bot_guild(state().settings.discord_guild_id)
@@ -956,7 +957,7 @@ async def me(request: Request) -> dict[str, Any]:
         "guild_permissions": user.guild_permissions,
         "can_manage_changes": user.can_manage_changes,
         "can_manage_admin": can_manage_admin,
-        "can_manage_guilds": bool(managed_guilds),
+        "can_manage_guilds": can_manage_bot,
         "can_manage_bot": can_manage_bot,
         "auth_provider": user.auth_provider,
         "can_connect_peep": can_manage_admin and user.auth_provider != "peep",
@@ -971,26 +972,21 @@ async def public_bot_stats() -> dict[str, int]:
 
 
 async def _managed_guild(user: Any, guild_id: int) -> dict[str, Any]:
+    # This is the authorization boundary, not the login-time guild list.
+    bot_guild = await _verify_live_guild_manager(guild_id, user.id)
     guilds = await state().cache.user_managed_guilds(user.id)
-    guild = next((item for item in guilds if item["id"] == guild_id), None)
-    if guild is not None:
-        return guild
-    # Discord OAuth guild membership is cached at login time. A server created,
-    # joined, or reinstalled afterward would otherwise stay absent until logout.
-    # The bot's live guild record is authoritative for server owners.
-    bot_guild = await _discord_bot_guild(guild_id)
-    if bot_guild is None or int(bot_guild.get("owner_id") or 0) != user.id:
-        raise HTTPException(status_code=403, detail="You need Manage Server permission for this Discord server.")
+    cached = next((item for item in guilds if item["id"] == guild_id), None)
     icon_hash = bot_guild.get("icon")
     return {
         "id": guild_id,
-        "name": str(bot_guild.get("name") or "Discord Server"),
+        "name": str(bot_guild.get("name") or (cached or {}).get("name") or "Discord Server"),
         "icon_url": (
             f"https://cdn.discordapp.com/icons/{guild_id}/{icon_hash}.png?size=128"
-            if icon_hash else None
+            if icon_hash else (cached or {}).get("icon_url")
         ),
-        "permissions": 0,
-        "is_owner": True,
+        "is_owner": int(bot_guild.get("owner_id") or 0) == user.id,
+        "manage_server": bot_guild.get("_sc_manage_server", False),
+        "member_role_ids": bot_guild.get("_sc_member_role_ids", []),
     }
 
 
@@ -1139,7 +1135,7 @@ async def _assign_discord_award_role(guild_id: int, member_id: int, award_name: 
     return int(role["id"])
 
 
-async def _verify_live_guild_manager(guild_id: int, user_id: int) -> None:
+async def _verify_live_guild_manager(guild_id: int, user_id: int) -> dict[str, Any]:
     headers = {"Authorization": f"Bot {_public_bot_token()}"}
     timeout = aiohttp.ClientTimeout(total=state().settings.http_timeout_seconds)
     async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -1148,7 +1144,9 @@ async def _verify_live_guild_manager(guild_id: int, user_id: int) -> None:
             if response.status >= 400:
                 raise HTTPException(status_code=409, detail="Invite the bot to this server before saving settings.")
         if int(guild.get("owner_id", 0)) == user_id:
-            return
+            if await state().cache.guild_admin_access(guild_id) is None and await state().cache.guild_bot_settings(guild_id) is None:
+                raise HTTPException(status_code=409, detail="Complete administrator-role selection with /setup in Discord before configuring the bot on the website.")
+            return {**guild, "_sc_manage_server": True, "_sc_member_role_ids": []}
         async with session.get(
             f"https://discord.com/api/v10/guilds/{guild_id}/members/{user_id}", headers=headers
         ) as response:
@@ -1161,11 +1159,23 @@ async def _verify_live_guild_manager(guild_id: int, user_id: int) -> None:
                 raise HTTPException(status_code=503, detail="Discord role permissions are temporarily unavailable.")
     role_ids = {guild_id, *(int(role_id) for role_id in member.get("roles", []))}
     permissions = 0
+    ordinary_roles = set()
     for role in roles:
-        if int(role.get("id", 0)) in role_ids:
+        role_id = int(role.get("id", 0))
+        if role_id in role_ids:
             permissions |= int(role.get("permissions", "0"))
-    if not permissions & (0x8 | 0x20):
-        raise HTTPException(status_code=403, detail="You no longer have Manage Server permission for this server.")
+            if role_id != guild_id and not role.get("managed"):
+                ordinary_roles.add(role_id)
+    manage_server = bool(permissions & (0x8 | 0x20))
+    policy = await state().cache.guild_admin_access(guild_id)
+    if policy is not None:
+        if not ordinary_roles.intersection(policy["role_ids"]):
+            raise HTTPException(status_code=403, detail="You no longer hold one of this server's configured SC Companion administrator roles.")
+    elif not manage_server:
+        raise HTTPException(status_code=403, detail="You need Manage Server permission until this server selects SC Companion administrator roles.")
+    elif await state().cache.guild_bot_settings(guild_id) is None:
+        raise HTTPException(status_code=409, detail="Complete administrator-role selection with /setup in Discord before configuring the bot on the website.")
+    return {**guild, "_sc_manage_server": manage_server, "_sc_member_role_ids": sorted(ordinary_roles)}
 
 
 def _bot_invite_url(guild_id: int | None = None) -> str:
@@ -1233,37 +1243,49 @@ def _discover_existing_routes(channels: list[dict[str, Any]]) -> dict[str, list[
     }
 
 
-@app.get("/api/bot-management/guilds")
-async def manageable_bot_guilds(user=Depends(require_user)) -> list[dict[str, Any]]:
+async def _management_guild_list(user_id: int, memberships: list[dict[str, Any]], *, discover_owners: bool = True) -> list[dict[str, Any]]:
     configured_guilds = []
-    configured_ids: set[int] = set()
+    considered_ids: set[int] = set()
     bot_guild_ids = await _discord_bot_guild_ids()
-    for guild in await state().cache.user_managed_guilds(user.id):
-        if guild["id"] not in bot_guild_ids:
+    for guild in memberships:
+        guild_id = guild["id"]
+        if guild_id not in bot_guild_ids:
             continue
-        configured_ids.add(guild["id"])
+        considered_ids.add(guild_id)
+        policy = await state().cache.guild_admin_access(guild_id)
+        if policy is not None:
+            # Even an OAuth Administrator cannot bypass explicit role selection.
+            try:
+                await _verify_live_guild_manager(guild_id, user_id)
+            except HTTPException as error:
+                if error.status_code not in (403, 409):
+                    logging.warning("Could not verify SC Companion access for a guild")
+                continue
+        elif not (guild.get("owner") or int(guild.get("permissions", 0)) & (0x8 | 0x20)):
+            continue
         configured_guilds.append({
-            "id": _snowflake(guild["id"]),
-            "name": guild["name"],
-            "icon_url": guild["icon_url"],
-            "bot_installed": True,
+            "id": _snowflake(guild_id), "name": guild["name"], "icon_url": guild["icon_url"], "bot_installed": True,
         })
-    for guild_id in sorted(bot_guild_ids - configured_ids):
+    # Existing sessions may predate a new guild. Preserve owner discovery
+    # without trusting a cached role or exposing other guild metadata.
+    for guild_id in sorted(bot_guild_ids - considered_ids) if discover_owners else []:
         guild = await _discord_bot_guild(guild_id)
-        if guild is None or int(guild.get("owner_id") or 0) != user.id:
+        if guild is None or int(guild.get("owner_id") or 0) != user_id:
             continue
         icon_hash = guild.get("icon")
         configured_guilds.append({
             "id": _snowflake(guild_id),
             "name": str(guild.get("name") or "Discord Server"),
-            "icon_url": (
-                f"https://cdn.discordapp.com/icons/{guild_id}/{icon_hash}.png?size=128"
-                if icon_hash else None
-            ),
+            "icon_url": f"https://cdn.discordapp.com/icons/{guild_id}/{icon_hash}.png?size=128" if icon_hash else None,
             "bot_installed": True,
         })
     configured_guilds.sort(key=lambda item: item["name"].casefold())
     return configured_guilds
+
+
+@app.get("/api/bot-management/guilds")
+async def manageable_bot_guilds(user=Depends(require_user)) -> list[dict[str, Any]]:
+    return await _management_guild_list(user.id, await state().cache.user_managed_guilds(user.id))
 
 
 @app.get("/api/bot-management/guilds/{guild_id}")
@@ -1276,8 +1298,6 @@ async def guild_bot_configuration(guild_id: int, user=Depends(require_user)) -> 
     channels = await _discord_guild_channels(guild_id) if bot_guild is not None else []
     awards_available = bot_guild is not None
     testing_guild = guild_id == state().settings.award_test_guild_id
-    if awards_available:
-        await _verify_live_guild_manager(guild_id, user.id)
     development = (await state().cache.get(f"guild:{guild_id}:development-announcements") or {}) if awards_available and testing_guild else None
     if development is not None:
         detected = next((item for item in channels if item["name"] == "development-announcements" and item["type"] in {0, 5}), None)
@@ -1384,7 +1404,6 @@ async def save_guild_bot_configuration(
     user=Depends(require_user),
 ) -> dict[str, Any]:
     guild = await _managed_guild(user, guild_id)
-    await _verify_live_guild_manager(guild_id, user.id)
     channels = await _discord_guild_channels(guild_id)
     channel_ids = {channel["id"] for channel in channels}
     command_channel_ids = {channel["id"] for channel in channels if channel["type"] in {0, 5}}
@@ -1425,8 +1444,17 @@ async def save_guild_bot_configuration(
 
 async def _award_dashboard_manager(guild_id: int, user: Any) -> dict[str, Any]:
     guild = await _managed_guild(user, guild_id)
-    await _verify_live_guild_manager(guild_id, user.id)
     return guild
+
+
+async def _award_operation_manager(guild_id: int, user: Any) -> dict[str, Any]:
+    guild = await _award_dashboard_manager(guild_id, user)
+    if guild.get("is_owner") or guild.get("manage_server"):
+        return guild
+    settings = await state().cache.award_settings(guild_id)
+    if settings.get("manager_role_id") in guild.get("member_role_ids", []):
+        return guild
+    raise HTTPException(status_code=403, detail="Managing award definitions, reviews or grants also requires the Award Manager role.")
 
 
 def _clean_award_requirements(requirements: list[str], award_type: str) -> list[str]:
@@ -1874,7 +1902,7 @@ async def create_reputation_channels(guild_id: int, user=Depends(require_user)) 
 @app.post("/api/bot-management/guilds/{guild_id}/awards")
 async def create_award_from_dashboard(guild_id: int, payload: AwardDefinitionRequest,
                                       user=Depends(require_user)) -> dict[str, Any]:
-    await _award_dashboard_manager(guild_id, user)
+    await _award_operation_manager(guild_id, user)
     requirements = _clean_award_requirements(payload.requirements, payload.award_type)
     existing = await state().cache.award_definitions(guild_id, active_only=False)
     if any(item["name"].casefold() == payload.name.strip().casefold() for item in existing):
@@ -1890,7 +1918,7 @@ async def create_award_from_dashboard(guild_id: int, payload: AwardDefinitionReq
 @app.put("/api/bot-management/guilds/{guild_id}/awards/{award_id}")
 async def update_award_from_dashboard(guild_id: int, award_id: int, payload: AwardDefinitionUpdateRequest,
                                       user=Depends(require_user)) -> dict[str, str]:
-    await _award_dashboard_manager(guild_id, user)
+    await _award_operation_manager(guild_id, user)
     award = await state().cache.award_definition(guild_id, award_id)
     if award is None:
         raise HTTPException(status_code=404, detail="That award was not found.")
@@ -1942,7 +1970,7 @@ async def update_award_from_dashboard(guild_id: int, award_id: int, payload: Awa
 @app.delete("/api/bot-management/guilds/{guild_id}/awards/{award_id}")
 async def delete_award_from_dashboard(guild_id: int, award_id: int,
                                       user=Depends(require_user)) -> dict[str, str]:
-    await _award_dashboard_manager(guild_id, user)
+    await _award_operation_manager(guild_id, user)
     award = await state().cache.award_definition(guild_id, award_id)
     if award is None:
         raise HTTPException(status_code=404, detail="That award was not found.")
@@ -1967,7 +1995,7 @@ async def delete_award_from_dashboard(guild_id: int, award_id: int,
 @app.post("/api/bot-management/guilds/{guild_id}/awards/reports/{report_id}")
 async def review_award_from_dashboard(guild_id: int, report_id: int, payload: AwardReviewRequest,
                                       user=Depends(require_user)) -> dict[str, Any]:
-    await _award_dashboard_manager(guild_id, user)
+    await _award_operation_manager(guild_id, user)
     result = await state().cache.review_award_report(guild_id, report_id, payload.decision, user.id)
     if result is None:
         raise HTTPException(status_code=409, detail="That pending report was not found or was already reviewed.")
@@ -2000,7 +2028,7 @@ async def review_award_from_dashboard(guild_id: int, report_id: int, payload: Aw
 @app.post("/api/bot-management/guilds/{guild_id}/awards/grants")
 async def grant_award_from_dashboard(guild_id: int, payload: AwardGrantRequest,
                                      user=Depends(require_user)) -> dict[str, Any]:
-    await _award_dashboard_manager(guild_id, user)
+    await _award_operation_manager(guild_id, user)
     award = await state().cache.award_definition(guild_id, payload.award_id)
     if award is None or not award["active"]:
         raise HTTPException(status_code=422, detail="Choose an active award.")
@@ -2804,7 +2832,7 @@ async def discord_callback(
             raise HTTPException(status_code=403, detail="The Peep account must match the SC Companion login.")
     await state().cache.replace_user_managed_guilds(
         user.id,
-        [asdict(guild) for guild in user.managed_guilds],
+        [asdict(guild) for guild in (user.guild_memberships or user.managed_guilds)],
     )
     secret = session_secret(settings)
     if not secret:

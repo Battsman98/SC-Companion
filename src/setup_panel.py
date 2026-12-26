@@ -101,14 +101,15 @@ class UnifiedAdminPanel(discord.ui.LayoutView):
         bot, guild = interaction.client, interaction.guild
         current = await read_setup(bot, guild)
         errors = []
-        if _can_configure_optional_features(interaction, bot):
+        optional = await _can_configure_optional_features(interaction, bot)
+        if optional:
             for feature, label in OPTIONAL_LABELS.items():
                 if current[feature]["enabled"]:
                     err = await bot.cache.get(f"guild:{guild.id}:{feature}-setup-error")
                     if err:
                         errors.append(f"{label}: {err}")
         return cls(guild, interaction.user.id, current,
-                   optional=_can_configure_optional_features(interaction, bot),
+                   optional=optional,
                    pilot=guild.id == bot.settings.award_test_guild_id,
                    development=destination_available(bot.settings, guild.id),
                    notice=notice, errors=errors)
@@ -237,7 +238,7 @@ class UnifiedAdminPanel(discord.ui.LayoutView):
                 items.append(discord.ui.ActionRow(self._button(f"Create {ROLE_NAMES[key]}", create_callback),
                                                   self._button("Clear role", clear_role)))
         else:
-            items.append(discord.ui.TextDisplay("Awards and Reputation setup requires Manage Server permission."))
+            items.append(discord.ui.TextDisplay("Awards and Reputation setup requires a configured SC Companion administrator role."))
         if self.pilot:
             items.append(discord.ui.TextDisplay("The testing server retains its existing Awards and Reputation channel structure."))
         if self.errors:
@@ -247,8 +248,10 @@ class UnifiedAdminPanel(discord.ui.LayoutView):
         items.append(discord.ui.ActionRow(self._button("Save settings", self._save, style=discord.ButtonStyle.primary),
                                           self._button("Save & repair", self._repair),
                                           self._button("Refresh", self._reload)))
-        additional = [discord.ui.Button(label="Website panel", style=discord.ButtonStyle.link, url="https://sccompanion.org"),
-                      self._button("Uninstall", self._uninstall, style=discord.ButtonStyle.danger)]
+        additional = [discord.ui.Button(label="Website panel", style=discord.ButtonStyle.link, url="https://sccompanion.org")]
+        if self.guild.owner_id == self.user_id:
+            additional.append(self._button("Admin access", self._admin_access))
+            additional.append(self._button("Uninstall", self._uninstall, style=discord.ButtonStyle.danger))
         if self.development:
             from src.announcements import setup_development_announcements
             additional.append(self._button("Development announcements", setup_development_announcements))
@@ -256,11 +259,11 @@ class UnifiedAdminPanel(discord.ui.LayoutView):
         self.add_item(discord.ui.Container(*items, accent_colour=discord.Color.blurple()))
 
     async def interaction_check(self, interaction):
-        from src.bot import GameAssistBot, _can_manage_admin_commands, _can_configure_optional_features
+        from src.bot import GameAssistBot, _can_manage_setup, _can_configure_optional_features
         bot = interaction.client
         if (isinstance(bot, GameAssistBot) and interaction.guild_id == self.guild.id
-                and interaction.user.id == self.user_id and _can_manage_admin_commands(interaction, bot.settings)
-                and (not self.optional or _can_configure_optional_features(interaction, bot))):
+                and interaction.user.id == self.user_id and await _can_manage_setup(interaction, bot)
+                and (not self.optional or await _can_configure_optional_features(interaction, bot))):
             return True
         await interaction.response.send_message("You no longer have permission to configure this server.", ephemeral=True)
         return False
@@ -277,8 +280,20 @@ class UnifiedAdminPanel(discord.ui.LayoutView):
         await interaction.edit_original_response(view=await self.open(interaction, notice="Current saved settings loaded."))
         self.stop()
 
+    async def _admin_access(self, interaction):
+        from src.setup_access import AdminAccessPanel, bootstrap_permitted
+        policy = await interaction.client.cache.guild_admin_access(interaction.guild.id)
+        if not bootstrap_permitted(interaction, policy):
+            await interaction.response.send_message("Only the server owner can change administrator roles.", ephemeral=True)
+            return
+        await interaction.response.edit_message(view=AdminAccessPanel(interaction.guild, interaction.user.id, policy))
+        self.stop()
+
     async def _uninstall(self, interaction):
-        from src.bot import build_uninstall_warning_embed, ConfirmBotUninstallView
+        from src.bot import build_uninstall_warning_embed, ConfirmBotUninstallView, _can_uninstall_bot
+        if not await _can_uninstall_bot(interaction, interaction.client):
+            await interaction.response.send_message("Only the server owner can uninstall SC Companion.", ephemeral=True)
+            return
         await interaction.response.send_message(embed=build_uninstall_warning_embed(), view=ConfirmBotUninstallView(), ephemeral=True)
 
     async def _save(self, interaction):
@@ -288,8 +303,11 @@ class UnifiedAdminPanel(discord.ui.LayoutView):
         await self._apply(interaction, repair=True)
 
     async def _apply(self, interaction, *, repair):
-        from src.bot import _can_configure_optional_features, _private_feature_queue
+        from src.bot import _can_manage_setup, _can_configure_optional_features, _private_feature_queue
         bot, guild = interaction.client, interaction.guild
+        if not await _can_manage_setup(interaction, bot):
+            await interaction.response.send_message("You no longer have a configured SC Companion administrator role.", ephemeral=True)
+            return
         await interaction.response.defer()
         current = await read_setup(bot, guild)
         result = _merge_setup(self.initial, self.draft, current)
@@ -306,8 +324,8 @@ class UnifiedAdminPanel(discord.ui.LayoutView):
         if guild.me is None or not guild.me.guild_permissions.manage_channels:
             await fail("SC Companion needs Manage Channels permission to finish channel setup.")
             return
-        if self.optional and not _can_configure_optional_features(interaction, bot):
-            await fail("Manage Server permission is required for optional features.")
+        if self.optional and not await _can_configure_optional_features(interaction, bot):
+            await fail("A configured SC Companion administrator role is required for optional features.")
             return
         optional_changed = self.optional and (any(result[k] != current[k] for k in OPTIONAL_LABELS) or bool(self.create_roles))
         if self.optional and (optional_changed or repair):

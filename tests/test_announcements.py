@@ -39,8 +39,10 @@ def test_reputation_setup_allows_public_server_managers_not_members():
         bot = Mock(spec=GameAssistBot)
         bot.settings = SimpleNamespace(runtime_profile='public', award_test_guild_id=1)
         member = Mock(spec=discord.Member)
+        member.id = 5
+        bot.cache = SimpleNamespace(guild_admin_access=AsyncMock(return_value=None), guild_bot_settings=AsyncMock(return_value={'modules': {}}))
         member.guild_permissions = discord.Permissions(manage_guild=False)
-        interaction = SimpleNamespace(client=bot, guild=SimpleNamespace(id=2), guild_id=2,
+        interaction = SimpleNamespace(client=bot, guild=SimpleNamespace(id=2, owner_id=4), guild_id=2,
                                       user=member, response=SimpleNamespace(send_message=AsyncMock()))
         assert not await ReputationAdminView().interaction_check(interaction)
         member.guild_permissions = discord.Permissions(manage_guild=True)

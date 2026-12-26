@@ -363,6 +363,17 @@ class SQLiteCache:
         )
         connection.execute(
             """
+            CREATE TABLE IF NOT EXISTS guild_admin_access (
+                guild_id INTEGER PRIMARY KEY,
+                role_ids_json TEXT NOT NULL,
+                created_role_id INTEGER,
+                configured_by INTEGER NOT NULL,
+                revision TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            """
             CREATE TABLE IF NOT EXISTS user_managed_guilds (
                 user_id INTEGER NOT NULL,
                 guild_id INTEGER NOT NULL,
@@ -851,6 +862,42 @@ class SQLiteCache:
                  "citation": str(row[5]), "granted_by": int(row[6]),
                  "granted_at": int(row[7])} for row in rows]
 
+    async def guild_admin_access(self, guild_id: int) -> dict[str, Any] | None:
+        row = self._connection.execute(
+            "SELECT role_ids_json, created_role_id, configured_by, revision FROM guild_admin_access WHERE guild_id = ?",
+            (guild_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return {"role_ids": [int(role_id) for role_id in json.loads(row[0])],
+                "created_role_id": int(row[1]) if row[1] else None,
+                "configured_by": int(row[2]), "revision": str(row[3])}
+
+    async def save_guild_admin_access(
+        self, guild_id: int, role_ids: list[int], created_role_id: int | None,
+        configured_by: int, expected_revision: str | None,
+    ) -> bool:
+        # An empty approved list means owner-only access, not an unconfigured
+        # installation. The row is permanent rather than an expiring cache key.
+        selected = sorted(set(int(role_id) for role_id in role_ids))
+        if guild_id in selected or any(role_id <= 0 for role_id in selected) or len(selected) > 25:
+            raise ValueError("Invalid bot-administrator role selection")
+        revision = uuid4().hex
+        if expected_revision is None:
+            cursor = self._connection.execute(
+                "INSERT INTO guild_admin_access (guild_id, role_ids_json, created_role_id, configured_by, revision) "
+                "VALUES (?, ?, ?, ?, ?) ON CONFLICT(guild_id) DO NOTHING",
+                (guild_id, json.dumps(selected), created_role_id, configured_by, revision),
+            )
+        else:
+            cursor = self._connection.execute(
+                "UPDATE guild_admin_access SET role_ids_json = ?, created_role_id = ?, configured_by = ?, revision = ? "
+                "WHERE guild_id = ? AND revision = ?",
+                (json.dumps(selected), created_role_id, configured_by, revision, guild_id, expected_revision),
+            )
+        self._connection.commit()
+        return cursor.rowcount == 1
+
     async def save_guild_bot_settings(
         self,
         guild_id: int,
@@ -1067,6 +1114,7 @@ class SQLiteCache:
             ("DELETE FROM discord_monthly_activity WHERE guild_id = ?", (guild_id,)),
             ("DELETE FROM discord_voice_sessions WHERE guild_id = ?", (guild_id,)),
             ("DELETE FROM guild_bot_settings WHERE guild_id = ?", (guild_id,)),
+            ("DELETE FROM guild_admin_access WHERE guild_id = ?", (guild_id,)),
             ("DELETE FROM user_managed_guilds WHERE guild_id = ?", (guild_id,)),
             ("DELETE FROM feedback_ticket_mirrors WHERE origin_guild_id = ?", (guild_id,)),
             ("DELETE FROM global_review_requests WHERE origin_guild_id = ?", (guild_id,)),
