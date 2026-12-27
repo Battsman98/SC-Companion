@@ -302,6 +302,7 @@ window.addEventListener("beforeunload", () => { stopInventoryScanner(false); sto
 window.addEventListener("pagehide", () => { stopInventoryScanner(false); stopBlueprintScanner(); });
 
 let currentUser = { authenticated: false };
+let guildConfigurationRequest = 0;
 let savedBlueprintNames = new Set();
 let blueprintScannerStream = null;
 const blueprintScannerCrop = { x: 0.1, y: 0.1, width: 0.8, height: 0.8 };
@@ -1224,6 +1225,7 @@ async function loadManageableGuilds() {
   const select = document.querySelector("#managedGuildSelect");
   if (!select || !currentUser.authenticated || !currentUser.can_manage_bot) return;
   const selected = select.value;
+  ++guildConfigurationRequest;
   outputs.botManagement.innerHTML = stateMessage("Loading Discord servers...");
   try {
     const guilds = await api("/api/bot-management/guilds");
@@ -1351,7 +1353,106 @@ async function setupDevelopmentAnnouncements(event) {
   }
 }
 
+function renderGuildAdminAccess(config) {
+  const access = config.admin_access;
+  if (!access) return "";
+  const roles = [...access.roles].sort((left, right) => left.name.localeCompare(right.name));
+  const selected = new Set(access.role_ids);
+  const missingCount = access.role_ids.filter((id) => !roles.some((role) => role.id === id)).length;
+  const selectedNames = roles.filter((role) => selected.has(role.id)).map((role) => escapeHtml(role.name));
+  return `<section id="bot-management-access" class="bot-management-panel" data-bot-management-panel="access" role="tabpanel">
+    <div class="section-heading"><h3>Bot administrator access</h3><p>Choose the Discord roles allowed to modify SC Companion in Discord and on this website. The server owner always retains access.</p></div>
+    ${access.can_edit ? `<form data-bot-admin-access-form data-guild-id="${escapeAttribute(config.guild.id)}" data-revision="${escapeAttribute(access.revision || "")}">
+      <fieldset class="bot-admin-role-fieldset"><legend>Administrator roles</legend>
+        <label class="bot-role-search">Find a role<input type="search" data-bot-role-search placeholder="Search Discord roles"></label>
+        <div class="bot-admin-role-list">${roles.map((role) => `<label class="bot-admin-role" data-bot-role-row><input type="checkbox" name="role_ids" value="${escapeAttribute(role.id)}" ${selected.has(role.id) ? "checked" : ""}><span>${escapeHtml(role.name)}${role.id === access.created_role_id ? " (bot-created)" : ""}</span></label>`).join("") || '<p class="form-note">No eligible server roles found.</p>'}</div>
+        <small data-bot-role-count></small>
+        ${missingCount ? '<p class="form-note">Some previously selected roles no longer exist or are managed by Discord. Saving will remove them from the access list.</p>' : ""}
+        <p class="form-note">Select up to 25 existing roles. Leaving all roles unchecked means owner-only access. Managed integration roles and @everyone cannot be selected.</p>
+      </fieldset>
+      <div class="bot-management-actions"><button type="submit">${access.configured ? "Save Administrator Access" : "Save Access &amp; Continue"}</button><span data-bot-access-status role="status"></span></div>
+    </form>` : `<p><strong>Current administrator roles:</strong> ${selectedNames.length ? selectedNames.join(", ") : "Owner only"}</p><p class="form-note">Only the server owner can change saved administrator access.</p>`}
+    ${access.can_remove ? `<section class="bot-removal-zone" aria-labelledby="botRemovalHeading">
+      <h3 id="botRemovalHeading">Remove SC Companion</h3>
+      <p>Remove the bot from ${escapeHtml(config.guild.name)}. This clears its saved server configuration and server-owned bot data, including awards and progress. Existing Discord channels and roles remain.</p>
+      <button type="button" class="danger-button" data-remove-bot data-guild-id="${escapeAttribute(config.guild.id)}" data-guild-name="${escapeAttribute(config.guild.name)}">Remove Bot from Server</button>
+      <p data-bot-removal-status role="status"></p>
+    </section>` : ""}
+  </section>`;
+}
+
+function bindGuildAdminAccess() {
+  const form = outputs.botManagement.querySelector("[data-bot-admin-access-form]");
+  if (form) {
+    const count = form.querySelector("[data-bot-role-count]");
+    const submit = form.querySelector('button[type="submit"]');
+    const updateCount = () => {
+      const selected = form.querySelectorAll('input[name="role_ids"]:checked').length;
+      count.textContent = `${selected} of 25 roles selected`;
+      submit.disabled = selected > 25;
+    };
+    form.addEventListener("change", updateCount);
+    form.querySelector("[data-bot-role-search]").addEventListener("input", (event) => {
+      const term = event.target.value.trim().toLowerCase();
+      form.querySelectorAll("[data-bot-role-row]").forEach((row) => {
+        row.hidden = !row.textContent.toLowerCase().includes(term);
+      });
+    });
+    updateCount();
+    form.addEventListener("submit", saveBotAdminAccess);
+  }
+  outputs.botManagement.querySelector("[data-remove-bot]")?.addEventListener("click", removeBotInstallation);
+}
+
+async function saveBotAdminAccess(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const status = form.querySelector("[data-bot-access-status]");
+  const button = form.querySelector('button[type="submit"]');
+  const roleIds = [...form.querySelectorAll('input[name="role_ids"]:checked')].map((input) => input.value);
+  if (roleIds.length > 25) return;
+  button.disabled = true;
+  status.textContent = "Saving administrator access...";
+  try {
+    await api(`/api/bot-management/guilds/${encodeURIComponent(form.dataset.guildId)}/admin-access`, {
+      method: "PUT", body: { role_ids: roleIds, revision: form.dataset.revision || null },
+    });
+    document.querySelector("#botManagementNotice").textContent = "Administrator access saved.";
+    activeBotManagementSection = "setup";
+    await loadManageableGuilds();
+  } catch (error) {
+    status.textContent = error.message;
+    button.disabled = false;
+  }
+}
+
+async function removeBotInstallation(event) {
+  const button = event.currentTarget;
+  const accepted = await confirmDestructiveAction({
+    title: "Remove SC Companion?",
+    message: `Remove SC Companion from "${button.dataset.guildName}"? The bot will leave and its saved server configuration, awards, and progress will be cleared. Existing channels and roles will remain. Invite it again to reinstall.`,
+    confirmLabel: "Remove Bot",
+  });
+  if (!accepted || !button.isConnected) return;
+  const status = outputs.botManagement.querySelector("[data-bot-removal-status]");
+  button.disabled = true;
+  status.textContent = "Removing SC Companion...";
+  try {
+    const response = await api(`/api/bot-management/guilds/${encodeURIComponent(button.dataset.guildId)}/installation`, {
+      method: "DELETE", body: { confirm_guild_id: button.dataset.guildId },
+    });
+    document.querySelector("#botManagementNotice").textContent = response.cleanup_pending
+      ? `SC Companion was removed from ${button.dataset.guildName}, but saved data cleanup could not be verified.`
+      : `SC Companion was removed from ${button.dataset.guildName}.`;
+    await loadManageableGuilds();
+  } catch (error) {
+    status.textContent = error.message;
+    button.disabled = false;
+  }
+}
+
 async function loadGuildBotConfiguration(guildId) {
+  const request = ++guildConfigurationRequest;
   if (!guildId) {
     outputs.botManagement.innerHTML = stateMessage("Choose a Discord server to configure.");
     return;
@@ -1359,13 +1460,20 @@ async function loadGuildBotConfiguration(guildId) {
   outputs.botManagement.innerHTML = stateMessage("Loading bot settings...");
   try {
     const config = await api(`/api/bot-management/guilds/${encodeURIComponent(guildId)}`);
+    if (request !== guildConfigurationRequest) return;
     if (!config.bot_installed) {
       outputs.botManagement.innerHTML = `<div class="state"><strong>SC Companion is not in ${escapeHtml(config.guild.name)} yet.</strong><p>Invite the bot, approve the requested permissions, then return here and choose Refresh.</p>${config.invite_url ? `<a class="button-link" href="${escapeAttribute(config.invite_url)}" target="_blank" rel="noopener">Invite Bot</a>` : ""}</div>`;
+      return;
+    }
+    if (config.configuration_allowed === false) {
+      outputs.botManagement.innerHTML = renderGuildAdminAccess(config);
+      bindGuildAdminAccess();
       return;
     }
     const setupMode = config.channel_setup_mode || "";
     const managementSections = [
       ["setup", "Setup"],
+      ["access", "Administrator Access"],
       ["features", "Features"],
       ["channels", "Channel Management"],
       ...(config.awards_available ? [["awards", "Awards"]] : []),
@@ -1378,7 +1486,7 @@ async function loadGuildBotConfiguration(guildId) {
       <section id="bot-management-setup" class="bot-management-panel" data-bot-management-panel="setup" role="tabpanel">
         <article class="bot-setup-guide" aria-labelledby="botSetupGuideTitle">
           <p class="guide-kicker">START HERE</p><h3 id="botSetupGuideTitle">How to set up the bot</h3>
-          <p>You must have the <strong>Manage Server</strong> permission in Discord.</p>
+          <p>Only the server owner and approved bot administrator roles can modify SC Companion after administrator access has been configured.</p>
           <ol><li>Choose whether SC Companion should create its channels automatically.</li><li>Open <strong>Features</strong> and enable the tools your server will use.</li><li>For manual setup, open <strong>Channel Management</strong> and assign each feature.</li><li>Save the settings, then test the bot with <strong>/admin health</strong> in Discord.</li></ol>
           <p class="form-note">Your choices apply only to ${escapeHtml(config.guild.name)}.</p>
         </article>
@@ -1406,10 +1514,12 @@ async function loadGuildBotConfiguration(guildId) {
         <div class="bot-management-actions"><button type="submit">Save Channels</button><span data-bot-management-status></span></div>
       </section>
     </form>
+    ${renderGuildAdminAccess(config)}
     ${config.awards_available ? `<section id="bot-management-awards" class="bot-management-panel" data-bot-management-panel="awards" role="tabpanel" hidden>${renderAwardManagement(config)}</section>` : ""}`;
     if (config.awards_available) outputs.botManagement.insertAdjacentHTML("beforeend", `<section id="bot-management-progress" class="bot-management-panel" data-bot-management-panel="progress" role="tabpanel" hidden>${renderReputationManagement(config)}</section>`);
     outputs.botManagement.querySelectorAll("[data-development-create]").forEach((button) => button.addEventListener("click", setupDevelopmentAnnouncements));
     initializeBotManagementTabs();
+    bindGuildAdminAccess();
     outputs.botManagement.querySelector("[data-bot-management-form]")?.addEventListener("submit", saveGuildBotConfiguration);
     const managementForm = outputs.botManagement.querySelector("[data-bot-management-form]");
     bindDiscordChannelPickers(managementForm);
@@ -1450,7 +1560,7 @@ async function loadGuildBotConfiguration(guildId) {
     outputs.botManagement.querySelectorAll("[data-award-delete]").forEach((button) => button.addEventListener("click", deleteDashboardAward));
     outputs.botManagement.querySelectorAll("[data-award-review]").forEach((button) => button.addEventListener("click", reviewDashboardAward));
   } catch (error) {
-    outputs.botManagement.innerHTML = errorMessage(error.message);
+    if (request === guildConfigurationRequest) outputs.botManagement.innerHTML = errorMessage(error.message);
   }
 }
 
@@ -2504,7 +2614,7 @@ async function deleteDashboardAward(event) {
   const button = event.currentTarget;
   const section = button.closest("[data-award-management]");
   const awardName = button.dataset.awardName || "this award";
-  const accepted = await confirmInventoryClear({
+  const accepted = await confirmDestructiveAction({
     title: `Delete ${awardName}?`,
     message: "This removes the award, its Discord role, reports, and grant history. This cannot be undone.",
     confirmLabel: "Delete Award",
@@ -3105,7 +3215,7 @@ async function clearStationInventory() {
     outputs.inventory.innerHTML = stateMessage("Choose a station/location filter first, then press Clear Station.");
     return;
   }
-  const accepted = await confirmInventoryClear({
+  const accepted = await confirmDestructiveAction({
     title: "Clear station inventory?",
     message: `Clear all inventory items stored at "${location}"? This cannot be undone.`,
     confirmLabel: "Clear Station",
@@ -3119,7 +3229,7 @@ async function clearAllInventory() {
     outputs.inventory.innerHTML = stateMessage("Log in with Discord before clearing inventory.");
     return;
   }
-  const accepted = await confirmInventoryClear({
+  const accepted = await confirmDestructiveAction({
     title: "Clear all inventory?",
     message: "Clear every inventory item across all stations and locations? This cannot be undone.",
     confirmLabel: "Clear All",
@@ -3128,7 +3238,7 @@ async function clearAllInventory() {
   await clearInventory({ location: null, label: "your full inventory" });
 }
 
-function confirmInventoryClear({ title, message, confirmLabel }) {
+function confirmDestructiveAction({ title, message, confirmLabel }) {
   return new Promise((resolve) => {
     const backdrop = document.createElement("div");
     backdrop.className = "inventory-confirm-backdrop";
@@ -5535,7 +5645,7 @@ document.addEventListener("click", async (event) => {
     if (statusButton) {
       await api(`/api/me/refinery-orders/${statusButton.dataset.refineryId}/status`, { method: "PUT", body: { status: statusButton.dataset.refineryStatus } });
     } else if (deleteButton) {
-      const accepted = await confirmInventoryClear({
+      const accepted = await confirmDestructiveAction({
         title: "Remove refinery work order?",
         message: "This removes the saved order and cannot be undone.",
         confirmLabel: "Remove order",

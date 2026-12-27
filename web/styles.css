@@ -4262,3 +4262,47 @@ body.hangar-modal-open {
 .usage-report-total {
   color: var(--muted);
 }
+
+.bot-admin-role-fieldset {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 14px;
+  display: grid;
+  gap: 12px;
+}
+.bot-role-search {
+  display: grid;
+  gap: 6px;
+}
+.bot-admin-role-list {
+  display: grid;
+  gap: 6px;
+  max-height: 290px;
+  overflow-y: auto;
+}
+.bot-admin-role {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  cursor: pointer;
+}
+.bot-admin-role input[type="checkbox"] {
+  width: auto;
+  flex: 0 0 auto;
+  margin: 0;
+}
+.bot-admin-role span {
+  overflow-wrap: anywhere;
+}
+.bot-removal-zone {
+  margin-top: 24px;
+  padding: 16px;
+  border: 1px solid var(--danger);
+  border-radius: 8px;
+}
+#botManagementNotice:empty, [data-bot-removal-status]:empty {
+  display: none;
+}

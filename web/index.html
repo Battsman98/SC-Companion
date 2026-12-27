@@ -6,7 +6,7 @@
   <title>Star Citizen Companion</title>
   <link rel="icon" href="/assets/sc-companion-favicon.png?v=20260907" type="image/png" sizes="64x64">
   <link rel="apple-touch-icon" href="/assets/sc-companion-icon.png?v=20260907-2">
-  <link rel="stylesheet" href="/assets/styles.css?v=20261226-restored-admin-tabs">
+  <link rel="stylesheet" href="/assets/styles.css?v=20261226-website-bot-access">
   <link rel="stylesheet" href="/assets/hotfix-overlay.css?v=20260815-scanner-errors">
   <link rel="stylesheet" href="/assets/ccu-planner.css?v=20261030-copy-controls">
 </head>
@@ -684,7 +684,7 @@
       <div class="section-heading">
         <p class="guide-kicker">DISCORD CONTROL PANEL</p>
         <h2>Bot Management</h2>
-        <p>Choose a Discord server you manage. If the bot is already there, you can set it up now. If it is not there, the panel will show an invite button.</p>
+        <p>Choose an installed Discord server to configure bot administrator access, features, and channels.</p>
       </div>
       <article class="tool-card bot-management-card">
         <label for="managedGuildSelect">Discord server</label>
@@ -694,6 +694,7 @@
           </select>
           <button type="button" data-action-button="refreshBotManagement">Refresh</button>
         </div>
+        <p id="botManagementNotice" class="form-note" role="status"></p>
         <div id="botManagementOutput" class="results"></div>
       </article>
     </section>
@@ -870,7 +871,7 @@
 
   <script src="/assets/hotfix-overlay.js?v=20260815-scanner-errors" defer></script>
   <script src="/assets/home-images.js?v=20261029" defer></script>
-  <script src="/assets/app.js?v=20261226-restored-admin-tabs" defer></script>
+  <script src="/assets/app.js?v=20261226-website-bot-access" defer></script>
   <script src="/assets/hangarlink-csv.js?v=20261030" defer></script>
   <script src="/assets/ccu-planner.js?v=20261110-importer-release-metadata" defer></script>
 </body>

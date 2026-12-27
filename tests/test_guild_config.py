@@ -385,6 +385,7 @@ def test_channel_picker_preserves_category_relationships(monkeypatch) -> None:
         channel_id = 1533026212463775755
         cache = SimpleNamespace(
             guild_bot_settings=AsyncMock(return_value=None),
+            guild_admin_access=AsyncMock(return_value={"role_ids": [], "created_role_id": None, "revision": "saved"}),
             award_settings=AsyncMock(return_value={"enabled": False}),
             award_definitions=AsyncMock(return_value=[]),
             pending_award_reports=AsyncMock(return_value=[]),

@@ -378,6 +378,15 @@ class GuildBotSettingsRequest(BaseModel):
     channel_setup_mode: str = Field(default="manual", pattern="^(automatic|manual)$")
 
 
+class GuildAdminAccessRequest(BaseModel):
+    role_ids: list[int] = Field(max_length=25)
+    revision: str | None = Field(max_length=64)
+
+
+class GuildBotRemovalRequest(BaseModel):
+    confirm_guild_id: int
+
+
 class AwardSettingsRequest(BaseModel):
     enabled: bool
     manager_role_id: int | None = None
@@ -971,9 +980,10 @@ async def public_bot_stats() -> dict[str, int]:
     return {"active_servers": stats["active_servers"]}
 
 
-async def _managed_guild(user: Any, guild_id: int) -> dict[str, Any]:
+async def _managed_guild(user: Any, guild_id: int, *, allow_unconfigured: bool = False) -> dict[str, Any]:
     # This is the authorization boundary, not the login-time guild list.
-    bot_guild = await _verify_live_guild_manager(guild_id, user.id)
+    bot_guild = (await _verify_live_guild_manager(guild_id, user.id, allow_unconfigured=True)
+                 if allow_unconfigured else await _verify_live_guild_manager(guild_id, user.id))
     guilds = await state().cache.user_managed_guilds(user.id)
     cached = next((item for item in guilds if item["id"] == guild_id), None)
     icon_hash = bot_guild.get("icon")
@@ -1135,7 +1145,7 @@ async def _assign_discord_award_role(guild_id: int, member_id: int, award_name: 
     return int(role["id"])
 
 
-async def _verify_live_guild_manager(guild_id: int, user_id: int) -> dict[str, Any]:
+async def _verify_live_guild_manager(guild_id: int, user_id: int, *, allow_unconfigured: bool = False) -> dict[str, Any]:
     headers = {"Authorization": f"Bot {_public_bot_token()}"}
     timeout = aiohttp.ClientTimeout(total=state().settings.http_timeout_seconds)
     async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -1144,8 +1154,9 @@ async def _verify_live_guild_manager(guild_id: int, user_id: int) -> dict[str, A
             if response.status >= 400:
                 raise HTTPException(status_code=409, detail="Invite the bot to this server before saving settings.")
         if int(guild.get("owner_id", 0)) == user_id:
-            if await state().cache.guild_admin_access(guild_id) is None and await state().cache.guild_bot_settings(guild_id) is None:
-                raise HTTPException(status_code=409, detail="Complete administrator-role selection with /setup in Discord before configuring the bot on the website.")
+            if (not allow_unconfigured and await state().cache.guild_admin_access(guild_id) is None
+                    and await state().cache.guild_bot_settings(guild_id) is None):
+                raise HTTPException(status_code=409, detail="Select SC Companion administrator roles in Bot Management on the website or with /setup in Discord first.")
             return {**guild, "_sc_manage_server": True, "_sc_member_role_ids": []}
         async with session.get(
             f"https://discord.com/api/v10/guilds/{guild_id}/members/{user_id}", headers=headers
@@ -1173,8 +1184,8 @@ async def _verify_live_guild_manager(guild_id: int, user_id: int) -> dict[str, A
             raise HTTPException(status_code=403, detail="You no longer hold one of this server's configured SC Companion administrator roles.")
     elif not manage_server:
         raise HTTPException(status_code=403, detail="You need Manage Server permission until this server selects SC Companion administrator roles.")
-    elif await state().cache.guild_bot_settings(guild_id) is None:
-        raise HTTPException(status_code=409, detail="Complete administrator-role selection with /setup in Discord before configuring the bot on the website.")
+    elif not allow_unconfigured and await state().cache.guild_bot_settings(guild_id) is None:
+        raise HTTPException(status_code=409, detail="Select SC Companion administrator roles in Bot Management on the website or with /setup in Discord first.")
     return {**guild, "_sc_manage_server": manage_server, "_sc_member_role_ids": sorted(ordinary_roles)}
 
 
@@ -1288,11 +1299,94 @@ async def manageable_bot_guilds(user=Depends(require_user)) -> list[dict[str, An
     return await _management_guild_list(user.id, await state().cache.user_managed_guilds(user.id))
 
 
+def _guild_admin_access_payload(guild: dict[str, Any], policy, roles: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "configured": policy is not None,
+        "can_edit": bool(guild.get("is_owner") or (policy is None and guild.get("manage_server"))),
+        "can_remove": bool(guild.get("is_owner")),
+        "revision": policy["revision"] if policy is not None else None,
+        "role_ids": [_snowflake(role_id) for role_id in (policy or {}).get("role_ids", [])],
+        "created_role_id": _snowflake((policy or {}).get("created_role_id")),
+        "roles": [{"id": _snowflake(role["id"]), "name": role["name"]} for role in roles
+                  if not role["managed"] and int(role["id"]) != guild["id"]],
+    }
+
+
+@app.put("/api/bot-management/guilds/{guild_id}/admin-access")
+async def save_guild_admin_access(guild_id: int, payload: GuildAdminAccessRequest,
+                                  user=Depends(require_user)) -> dict[str, Any]:
+    guild = await _managed_guild(user, guild_id, allow_unconfigured=True)
+    cache = state().cache
+    policy = await cache.guild_admin_access(guild_id)
+    # Only the owner can modify an established policy; before initial setup,
+    # current Discord server managers may bootstrap it, just as in /setup.
+    if not (guild["is_owner"] or (policy is None and guild["manage_server"])):
+        raise HTTPException(status_code=403, detail="Only the server owner can change saved bot administrator access.")
+    if payload.revision != (policy or {}).get("revision"):
+        raise HTTPException(status_code=409, detail="Administrator access changed. Refresh the server settings and try again.")
+    roles = await _discord_guild_roles(guild_id)
+    eligible = {int(role["id"]) for role in roles if not role["managed"] and int(role["id"]) != guild_id}
+    selected = sorted(set(payload.role_ids))
+    if not set(selected).issubset(eligible):
+        raise HTTPException(status_code=422, detail="Select existing server roles, not @everyone, managed roles, or roles from another server.")
+    if not await cache.save_guild_admin_access(guild_id, selected, (policy or {}).get("created_role_id"),
+                                               user.id, payload.revision):
+        raise HTTPException(status_code=409, detail="Administrator access changed. Refresh the server settings and try again.")
+    return {"status": "saved", "role_ids": [_snowflake(role_id) for role_id in selected]}
+
+
+@app.delete("/api/bot-management/guilds/{guild_id}/installation")
+async def remove_guild_bot(guild_id: int, payload: GuildBotRemovalRequest,
+                           user=Depends(require_user)) -> dict[str, Any]:
+    if payload.confirm_guild_id != guild_id:
+        raise HTTPException(status_code=422, detail="Confirm the selected server before removing SC Companion.")
+    settings = state().settings
+    # Never fall back to Peep's token for a destructive public-bot action.
+    token = settings.public_discord_token
+    if not token or token == settings.discord_token:
+        raise HTTPException(status_code=503, detail="SC Companion removal is not configured.")
+    guild = await _discord_bot_guild(guild_id)
+    if guild is None:
+        raise HTTPException(status_code=409, detail="SC Companion is not installed in this server.")
+    if int(guild.get("owner_id") or 0) != user.id:
+        raise HTTPException(status_code=403, detail="Only the Discord server owner can remove SC Companion.")
+    cache = state().cache
+    holder = secrets.token_hex(16)
+    if not await cache.acquire_guild_setup_lease(guild_id, holder):
+        raise HTTPException(status_code=409, detail="Bot setup is still running. Try again in a few seconds.")
+    try:
+        # Leave this guild as SC Companion, not the signed-in Discord user.
+        # Discord channels and roles are never deleted by the website.
+        await _discord_api("DELETE", f"/users/@me/guilds/{guild_id}", bot_token=token)
+        # The bot's existing guild-remove event also performs this idempotent
+        # cleanup. Do it here as well in case the worker is offline.
+        try:
+            await cache.record_guild_installation(guild_id, str(guild.get("name") or "Discord Server"),
+                                                  guild.get("approximate_member_count"), active=False)
+            await cache.purge_guild_data(guild_id)
+        except Exception:
+            logging.exception("SC Companion left guild %s, but server data cleanup failed", guild_id)
+            return {"status": "removed", "cleanup_pending": True}
+    finally:
+        await cache.release_guild_setup_lease(guild_id, holder)
+    return {"status": "removed"}
+
+
 @app.get("/api/bot-management/guilds/{guild_id}")
 async def guild_bot_configuration(guild_id: int, user=Depends(require_user)) -> dict[str, Any]:
-    guild = await _managed_guild(user, guild_id)
+    guild = await _managed_guild(user, guild_id, allow_unconfigured=True)
     bot_guild = await _discord_bot_guild(guild_id)
     stored = await state().cache.guild_bot_settings(guild_id)
+    policy = await state().cache.guild_admin_access(guild_id)
+    roles = await _discord_guild_roles(guild_id) if bot_guild is not None else []
+    admin_access = _guild_admin_access_payload(guild, policy, roles)
+    guild_summary = {"id": _snowflake(guild["id"]), "name": guild["name"], "icon_url": guild["icon_url"]}
+    if policy is None and stored is None:
+        # A fresh server can select its administrators on the site, but no
+        # feature configuration is exposed until access has been saved.
+        return {"guild": guild_summary, "bot_installed": bot_guild is not None,
+                "invite_url": _bot_invite_url(guild_id), "admin_access": admin_access,
+                "configuration_allowed": False}
     enabled_default = guild_id == state().settings.discord_guild_id and stored is None
     modules = normalize_module_settings(stored.get("modules") if stored else None, enabled_default=enabled_default)
     channels = await _discord_guild_channels(guild_id) if bot_guild is not None else []
@@ -1326,7 +1420,6 @@ async def guild_bot_configuration(guild_id: int, user=Depends(require_user)) -> 
             except HTTPException:
                 logging.warning("Could not synchronize Discord role for award %s in guild %s",
                                 award["id"], guild_id)
-    roles = await _discord_guild_roles(guild_id) if bot_guild is not None and awards_available else []
     detected_routes = _discover_existing_routes(channels)
     if stored is None:
         for key, routes in detected_routes.items():
@@ -1341,7 +1434,9 @@ async def guild_bot_configuration(guild_id: int, user=Depends(require_user)) -> 
         if marketplace is not None:
             modules["trade_tools"]["resource_channel_id"] = int(marketplace["id"])
     return {
-        "guild": {"id": _snowflake(guild["id"]), "name": guild["name"], "icon_url": guild["icon_url"]},
+        "guild": guild_summary,
+        "admin_access": admin_access,
+        "configuration_allowed": True,
         "bot_installed": bot_guild is not None,
         "invite_url": _bot_invite_url(guild_id),
         "configured": stored is not None,
