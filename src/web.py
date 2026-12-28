@@ -1401,7 +1401,7 @@ async def submit_feedback(
 
     attachments: list[tuple[str, bytes, str]] = []
     total_bytes = 0
-    allowed_types = {"image/png", "image/jpeg", "image/webp", "image/gif"}
+    allowed_types = set(_UPLOAD_IMAGE_MIME.values())
     for index, upload in enumerate(images):
         content_type = (upload.content_type or "").lower()
         if content_type not in allowed_types:
@@ -1414,8 +1414,7 @@ async def submit_feedback(
         if total_bytes > 20 * 1024 * 1024:
             raise HTTPException(status_code=400, detail="Combined image size must be 20 MB or smaller.")
         try:
-            from PIL import Image
-            Image.open(BytesIO(data)).verify()
+            await asyncio.to_thread(_verify_supported_image, data, content_type=content_type)
         except Exception as error:
             raise HTTPException(status_code=400, detail="One of the attachments is not a valid image.") from error
         filename = re.sub(r"[^A-Za-z0-9._-]+", "-", Path(upload.filename or f"image-{index + 1}").name).strip(".-")
@@ -3455,6 +3454,59 @@ async def delete_my_inventory_item(item_id: int, user=Depends(require_user)) -> 
     return {"status": "removed"}
 
 
+# Limit decoders for untrusted website uploads to existing web image formats.
+_UPLOAD_IMAGE_MIME = {
+    "PNG": "image/png",
+    "JPEG": "image/jpeg",
+    "WEBP": "image/webp",
+    "GIF": "image/gif",
+}
+_MAX_UPLOAD_IMAGE_PIXELS = 24_000_000
+_MAX_UPLOAD_IMAGE_SIDE = 8192
+
+
+def _open_supported_image(data: bytes, *, content_type: str | None = None):
+    """Open an allowlisted image only, with bounded dimensions and pixel mode."""
+    from PIL import Image
+
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        image_format = "PNG"
+    elif data.startswith(b"\xff\xd8\xff"):
+        image_format = "JPEG"
+    elif data.startswith((b"GIF87a", b"GIF89a")):
+        image_format = "GIF"
+    elif data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        image_format = "WEBP"
+    else:
+        raise ValueError("Only PNG, JPG, WebP, and GIF images are supported.")
+    if content_type is not None and content_type != _UPLOAD_IMAGE_MIME[image_format]:
+        raise ValueError("Image content does not match the declared file type.")
+
+    # Pass an explicit format even after checking the signature: do not let
+    # Pillow try unrelated image plugins on malformed or mislabeled inputs.
+    image = Image.open(BytesIO(data), formats=(image_format,))
+    try:
+        width, height = image.size
+        if (
+            not 0 < width <= _MAX_UPLOAD_IMAGE_SIDE
+            or not 0 < height <= _MAX_UPLOAD_IMAGE_SIDE
+            or width * height > _MAX_UPLOAD_IMAGE_PIXELS
+        ):
+            raise ValueError("Image resolution exceeds the 24 megapixel or 8192 pixel side limit.")
+        # Screenshot OCR does not need signed integer, 16-bit or float images.
+        if image.mode in {"I", "F"} or image.mode.startswith("I;16"):
+            raise ValueError("Only standard 8-bit screenshot image modes are supported.")
+        return image
+    except Exception:
+        image.close()
+        raise
+
+
+def _verify_supported_image(data: bytes, *, content_type: str | None = None) -> None:
+    with _open_supported_image(data, content_type=content_type) as image:
+        image.verify()
+
+
 async def _protect_upload(data: bytes) -> None:
     protection = getattr(state(), "malware", None)
     if protection is None:
@@ -3486,7 +3538,7 @@ async def _ocr_blueprint_images(files: list[UploadFile]) -> tuple[str, str | Non
             continue
         await _protect_upload(data)
         try:
-            Image.open(BytesIO(data)).verify()
+            await asyncio.to_thread(_verify_supported_image, data)
             texts.append(await asyncio.to_thread(_read_image_text, data))
         except Exception as exc:
             return "\n".join(texts), f"Could not read {file.filename or 'image'}: {exc}"
@@ -3505,6 +3557,7 @@ async def _ocr_inventory_title_images(
             continue
         await _protect_upload(data)
         try:
+            await asyncio.to_thread(_verify_supported_image, data)
             text, calibrated_box, used_fast = await asyncio.to_thread(
                 _read_inventory_title,
                 data,
@@ -3528,6 +3581,7 @@ async def _ocr_inventory_title_candidates(
             continue
         await _protect_upload(data)
         try:
+            await asyncio.to_thread(_verify_supported_image, data)
             candidates = await asyncio.to_thread(
                 _read_inventory_title_candidates,
                 data,
@@ -3549,6 +3603,10 @@ async def _read_inventory_scanner_image(
         if not data:
             continue
         await _protect_upload(data)
+        try:
+            await asyncio.to_thread(_verify_supported_image, data)
+        except Exception as exc:
+            return b"", f"Could not read {file.filename or 'image'}: {exc}"
         return data, None
     return b"", None
 
@@ -3635,9 +3693,8 @@ def _inventory_title_candidate_is_plausible(text: str) -> bool:
 def _read_inventory_title_bands(image_data: bytes) -> str:
     """Read overlapping horizontal lines without assuming a fixed tooltip position."""
     try:
-        from PIL import Image
-
-        image = Image.open(BytesIO(image_data)).convert("RGB")
+        with _open_supported_image(image_data) as source_image:
+            image = source_image.convert("RGB")
         width, height = image.size
         if width < 2 or height < 2:
             return ""
@@ -3767,9 +3824,8 @@ def _read_title_above_volume_anchor(
         ]
 
     try:
-        from PIL import Image
-
-        image = Image.open(BytesIO(image_data)).convert("RGB")
+        with _open_supported_image(image_data) as source_image:
+            image = source_image.convert("RGB")
         width, height = image.size
         left = max(0, round(anchor_left - 6))
         top = max(0, round(anchor_top - (anchor_height * 1.45)))
@@ -3801,9 +3857,8 @@ def _read_title_above_volume_anchor(
 
 def _normalized_ocr_box(image_data: bytes, points: object) -> str | None:
     try:
-        from PIL import Image
-        image = Image.open(BytesIO(image_data))
-        width, height = image.size
+        with _open_supported_image(image_data) as image:
+            width, height = image.size
         coordinates = list(points)
         ys = [float(point[1]) for point in coordinates]
         padding_y = max(2, (max(ys) - min(ys)) * 0.12)
@@ -3819,11 +3874,11 @@ def _normalized_ocr_box(image_data: bytes, points: object) -> str | None:
 
 def _read_calibrated_inventory_title(image_data: bytes, title_box: str) -> str:
     try:
-        from PIL import Image
         values = [float(value) for value in title_box.split(",")]
         if len(values) != 4 or any(value < 0 or value > 1 for value in values):
             return ""
-        image = Image.open(BytesIO(image_data)).convert("RGB")
+        with _open_supported_image(image_data) as source_image:
+            image = source_image.convert("RGB")
         width, height = image.size
         left = round(values[0] * width)
         top = round(values[1] * height)
@@ -3869,7 +3924,10 @@ def _read_image_text_with_rapidocr(image_data: bytes) -> tuple[str, str | None]:
         return "", str(exc)
 
     try:
-        result, _ = engine(image_data)
+        # Passing a validated Pillow object prevents RapidOCR from reopening
+        # untrusted bytes using its unrestricted automatic format detection.
+        with _open_supported_image(image_data) as image:
+            result, _ = engine(image)
         lines = [str(item[1]).strip() for item in result or [] if len(item) > 1 and str(item[1]).strip()]
         return "\n".join(lines), None
     except Exception as exc:
@@ -3942,14 +4000,13 @@ def _rapid_ocr_engine():
 
 def _read_image_text_with_tesseract(image_data: bytes) -> tuple[str, str | None]:
     try:
-        from PIL import Image
         import pytesseract
     except Exception as exc:
         return "", str(exc)
 
     try:
-        image = Image.open(BytesIO(image_data))
-        return pytesseract.image_to_string(image), None
+        with _open_supported_image(image_data) as image:
+            return pytesseract.image_to_string(image), None
     except Exception as exc:
         return "", str(exc)
 
