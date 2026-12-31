@@ -222,67 +222,169 @@ def test_autocomplete_ships_prefers_starts_with_matches() -> None:
     assert matches == ["Drake Cutlass Black", "Origin 600i Executive Edition"]
 
 
-def test_ship_lookup_candidates_include_canonical_name() -> None:
+class ShipCache:
+    def __init__(self, values=None):
+        self.values = values or {}
+        self.ttls = {}
+
+    async def get(self, key):
+        return self.values.get(key)
+
+    async def set(self, key, value, ttl):
+        self.values[key] = value
+        self.ttls[key] = ttl
+
+
+def ship_source(values=None):
     source = StarCitizenWikiSource.__new__(StarCitizenWikiSource)
-    source._ship_names = [
-        "Argo RAFT",
-        "Argo RAFT Wikelo Work Special",
-        "Anvil Carrack",
+    source._cache = ShipCache(values)
+    source._settings = SimpleNamespace(cache_ttl_seconds=86400)
+    return source
+
+
+def test_ship_lookup_prefers_base_and_exact_variant():
+    source = ship_source()
+    rows = [
+        {"name": "RAFT Wikelo Work Special", "game_name": "Argo RAFT Wikelo Work Special"},
+        {"name": "RAFT", "game_name": "Argo RAFT"},
+        {"name": "Valkyrie Liberator Edition", "game_name": "Anvil Valkyrie Liberator Edition"},
+        {"name": "Liberator", "game_name": "Anvil Liberator"},
+        {"name": "Pulse LX", "game_name": "Mirai Pulse LX"},
+        {"name": "Pulse", "game_name": "Mirai Pulse"},
     ]
+    assert source._match_ship("argo raft", rows) == rows[1]
+    assert source._match_ship("Liberator", rows) == rows[3]
+    assert source._match_ship("Pulse", rows) == rows[5]
 
-    candidates = asyncio.run(source._ship_lookup_candidates("argo raft"))
 
-    assert candidates[:2] == ["argo raft", "Argo RAFT"]
+def test_taurus_lookup_uses_current_catalog_and_ignores_old_cache():
+    source = ship_source({"star-citizen-wiki:ship:v6:taurus": {"name": "bad old result"},
+                          "star-citizen-wiki:ship-names:v1": []})
+    base = {
+        "uuid": "d1c3fa10-b2d9-421e-8301-97dbf4d0c115",
+        "slug": "rsi-constellation-taurus",
+        "name": "Constellation Mk IV Taurus",
+        "game_name": "RSI Constellation Mk IV Taurus",
+        "cargo_capacity": 174,
+        "dimension": {"length": 70, "width": 27.75, "height": 15.25},
+        "uex_prices": {"purchase": [
+            {"price_buy": 7000000, "terminal_name": "New Deal - Lorville"},
+            {"price_buy": 7000000, "terminal_name": "Teach's Ship Shop - Levski"},
+        ]},
+        "images": [{"original_url": "https://example.test/taurus.png"}],
+    }
+    duplicate = {**base, "uuid": "gs", "slug": "rsi-constellation-taurus-gs",
+                 "uex_prices": {"purchase": []}}
+    special = {**duplicate, "uuid": "special", "slug": "rsi-constellation-taurus-gs-military",
+               "name": "Constellation Mk IV Taurus Wikelo War Special",
+               "game_name": "RSI Constellation Mk IV Taurus Wikelo War Special"}
+
+    async def fetch(url):
+        assert "/api/v2/" not in url
+        if "/api/vehicles?" in url:
+            return {"data": [duplicate, special, base],
+                    "meta": {"last_page": 1, "total": 3}}
+        if url.endswith("/vehicles"):
+            return {"data": [{"id": 49, "uuid": base["uuid"], "name": base["name"],
+                              "name_full": base["game_name"]}]}
+        if url.endswith("/vehicles_purchases_prices"):
+            return {"data": [{"id_vehicle": 49, "price_buy": 7641650, "terminal_name": "New Deal"},
+                             {"id_vehicle": 49, "price_buy": 7641650, "terminal_name": "Teach's Ship Shop"}]}
+        if url.endswith("/vehicles_prices"):
+            return {"data": [{"id_vehicle": 49, "vehicle_name": base["name"],
+                              "price": 200, "currency": "USD", "on_sale": 1}]}
+        raise AssertionError(url)
+
+    source._fetch_json = fetch
+
+    async def run():
+        for query in ("taurus", "RSI Constellation Mk IV Taurus", "Constellation Taurus"):
+            result = await source.lookup_ship(query)
+            assert result.name == base["game_name"]
+            assert result.cargo_capacity == 174
+            assert result.pledge.price == 200
+            assert [p.price for p in result.purchases] == [7641650, 7641650]
+            assert result.purchase_data_available
+        assert "RSI Constellation Mk IV Taurus" in await source.autocomplete_ships("taurus")
+
+    asyncio.run(run())
 
 
-def test_lookup_ship_retries_with_canonical_name() -> None:
-    class FakeCache:
-        async def get(self, key: str):
-            return None
+def test_uex_fallback_uses_exact_vehicle_id_not_shared_uuid():
+    source = ship_source()
+    vehicles = [
+        {"id": 239, "uuid": "shared", "name": "Guardian QI", "name_full": "Mirai Guardian QI"},
+        {"id": 257, "uuid": "shared", "name": "Guardian MX", "name_full": "Mirai Guardian MX", "scu": 2},
+    ]
+    async def fetch(url):
+        if url.endswith("/vehicles"):
+            return {"data": vehicles}
+        if url.endswith("/vehicles_purchases_prices"):
+            return {"data": [{"id_vehicle": 257, "price_buy": 123, "terminal_name": "Shop"}]}
+        raise AssertionError(url)
+    source._fetch_json = fetch
 
-        async def set(self, key: str, value, ttl: int) -> None:
-            return None
+    async def run():
+        mx = await source._lookup_uex_vehicle("Mirai Guardian MX", "shared")
+        qi = await source._lookup_uex_vehicle("Mirai Guardian QI", "shared")
+        assert mx["id"] == 257 and qi["id"] == 239
+        assert (await source._enrich_uex_ship(source._parse_uex_ship(mx), mx)).purchases[0].price == 123
+        no_location = await source._enrich_uex_ship(source._parse_uex_ship(qi), qi)
+        assert no_location.purchases == []
+        assert no_location.purchase_data_available
 
-    source = StarCitizenWikiSource.__new__(StarCitizenWikiSource)
-    source._cache = FakeCache()
-    source._settings = SimpleNamespace(cache_ttl_seconds=300)
-    source._ship_names = ["Argo RAFT"]
-    requested_urls = []
+    asyncio.run(run())
 
-    async def fake_fetch_json(url: str):
-        requested_urls.append(url)
-        if url.endswith("/Argo%20RAFT"):
-            return {
-                "data": {
-                    "game_name": "Argo RAFT",
-                    "manufacturer": {"name": "Argo Astronautics"},
-                    "type": {"en_EN": "cargo"},
-                    "size": {"en_EN": "small"},
-                    "production_status": {"en_EN": "flight-ready"},
-                    "cargo_capacity": 96,
-                    "crew": {"min": 1, "max": 2},
-                    "description": {"en_EN": "Cargo hauler."},
-                }
-            }
-        return {"data": None}
 
-    async def fake_fetch_pledge_price(data: dict):
+def test_lookup_recovers_specs_and_locations_from_uex_during_wiki_outage():
+    source = ship_source()
+    vehicle = {"id": 49, "uuid": "wiki-taurus", "name": "Constellation Mk IV Taurus",
+               "name_full": "RSI Constellation Mk IV Taurus", "scu": 174, "length": 70}
+    async def fetch(url):
+        if url.endswith("/vehicles"):
+            return {"data": [vehicle]}
+        if url.endswith("/vehicles_purchases_prices"):
+            return {"data": [{"id_vehicle": 49, "price_buy": 7641650, "terminal_name": "New Deal"}]}
         return None
+    source._fetch_json = fetch
+    result = asyncio.run(source.lookup_ship("taurus"))
+    assert result.name == vehicle["name_full"]
+    assert result.cargo_capacity == 174
+    assert result.purchases[0].price == 7641650
+    assert source._cache.ttls["star-citizen-wiki:ship:v7:taurus"] == 120
+    assert result.purchase_data_available
 
-    async def fake_lookup_rsi_ship(query: str):
-        return SimpleNamespace(image_url="https://example.test/raft-high-resolution.jpg")
 
-    source._fetch_json = fake_fetch_json
-    source._fetch_pledge_price = fake_fetch_pledge_price
-    source._lookup_rsi_ship = fake_lookup_rsi_ship
+def test_purchase_source_failure_preserves_unknown_state():
+    source = ship_source()
+    vehicle = {"id": 49, "name": "Constellation Mk IV Taurus"}
+    async def fetch(url):
+        return None
+    source._fetch_json = fetch
+    result = asyncio.run(source._enrich_uex_ship(source._parse_uex_ship(vehicle), vehicle))
+    assert result.purchases == []
+    assert result.purchase_data_available is False
 
-    result = asyncio.run(source.lookup_ship("argo raft"))
 
-    assert result is not None
-    assert result.name == "Argo RAFT"
-    assert result.image_url == "https://example.test/raft-high-resolution.jpg"
-    assert requested_urls[0].endswith("/argo%20raft")
-    assert requested_urls[1].endswith("/Argo%20RAFT")
+def test_failed_or_partial_wiki_catalog_is_not_cached():
+    source = ship_source()
+    async def fetch(url):
+        if "number]=1" in url:
+            return {"data": [{"uuid": "one", "name": "One"}], "meta": {"last_page": 2, "total": 2}}
+        return None
+    source._fetch_json = fetch
+    assert asyncio.run(source._get_ship_catalog()) == []
+    assert "star-citizen-wiki:ship-catalog:v1" not in source._cache.values
+
+
+def test_rsi_store_wrong_variant_is_not_selected():
+    source = ship_source()
+    async def search(query, limit=24):
+        return [SimpleNamespace(name="Valkyrie Liberator Edition"),
+                SimpleNamespace(name="Liberator")]
+    source._search_rsi_ships = search
+    assert asyncio.run(source._lookup_rsi_ship("Liberator")).name == "Liberator"
+    assert source._preferred_rsi_ship_resource([{"title": "Pulse LX"}], "Pulse") is None
 
 
 def test_fetch_pledge_price_caches_daily_vehicle_prices() -> None:

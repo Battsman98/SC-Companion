@@ -48,6 +48,7 @@ class ShipResult:
     source_url: str
     source_name: str
     image_url: str | None = None
+    purchase_data_available: bool = True
 
 
 @dataclass(frozen=True)

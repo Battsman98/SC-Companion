@@ -685,7 +685,7 @@ function renderShip(ship) {
     ["Availability check", "Updates daily from RSI and UEX pledge-store data"],
   ];
   const purchases = [
-    ["In-game purchase", ship.purchases?.map((item) => `${number(item.price)} aUEC at ${escapeHtml(item.terminal_name)}`).join("<br>")],
+    ["In-game purchase", ship.purchases?.map((item) => `${number(item.price)} aUEC at ${escapeHtml(item.terminal_name)}`).join("<br>") || (ship.purchase_data_available === false ? "Purchase data temporarily unavailable" : "No purchase locations found")],
     ["Source", link(ship.source_url, ship.source_name)],
   ];
   return `<article class="result-card" data-ship-card="${escapeAttribute(displayName)}">

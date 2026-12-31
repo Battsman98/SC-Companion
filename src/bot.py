@@ -12114,7 +12114,8 @@ def _format_pledge(result: ShipResult) -> str:
 
 def _format_purchases(result: ShipResult) -> str:
     if not result.purchases:
-        return "No in-game purchase locations found."
+        return ("No in-game purchase locations found." if result.purchase_data_available
+                else "In-game purchase data temporarily unavailable.")
 
     lines = []
     for purchase in result.purchases:

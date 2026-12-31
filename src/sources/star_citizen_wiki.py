@@ -24,6 +24,7 @@ class StarCitizenWikiSource:
         self._session = session
         self._ship_names: list[str] | None = None
         self._ship_names_loaded_at = 0.0
+        self._ship_catalog_lock = asyncio.Lock()
         self._ship_summaries: list[ShipResult] | None = None
         self._local_items: list[ItemLocatorResult] | None = None
         self._local_item_exact: dict[str, list[int]] = {}
@@ -440,35 +441,54 @@ class StarCitizenWikiSource:
         if not normalized_query:
             return None
 
-        cache_key = f"star-citizen-wiki:ship:v6:{normalized_query.lower()}"
+        cache_key = f"star-citizen-wiki:ship:v7:{normalized_query.lower()}"
         cached = await self._cache.get(cache_key)
         if cached:
             return self._ship_from_cache(cached)
 
-        data = None
-        for candidate in await self._ship_lookup_candidates(normalized_query):
-            api_url = f"{self.base_url}/api/v2/vehicles/{quote(candidate)}"
-            payload = await self._fetch_json(api_url)
-            data = payload.get("data") if isinstance(payload, dict) else None
-            if isinstance(data, dict):
-                break
-
-        if not isinstance(data, dict):
-            result = await self._lookup_rsi_ship(normalized_query)
-            if result is not None:
-                await self._cache.set(cache_key, self._ship_to_cache(result), self._settings.cache_ttl_seconds)
-            return result
+        catalog = await self._get_ship_catalog()
+        data = self._match_ship(normalized_query, catalog)
+        if data is None:
+            # Independently resolve UEX's stable identifier when Wiki is unavailable
+            # or its catalog lacks a new ship.
+            vehicle = await self._lookup_uex_vehicle(normalized_query, allow_partial=True)
+            if vehicle:
+                for identifier in (vehicle.get("uuid"), vehicle.get("slug")):
+                    if not identifier:
+                        continue
+                    payload = await self._fetch_json(f"{self.base_url}/api/vehicles/{quote(identifier)}")
+                    detail = payload.get("data") if isinstance(payload, dict) else None
+                    if isinstance(detail, dict) and self._ship_aliases(vehicle.get("name_full") or vehicle.get("name")) & (self._primary_ship_aliases(detail) | self._ship_aliases(detail.get("shipmatrix_name"))):
+                        data = detail
+                        break
+            if data is None:
+                result = await self._lookup_rsi_ship(vehicle.get("name") if vehicle else normalized_query)
+                if vehicle and result and not (self._ship_aliases(result.name) & self._primary_ship_aliases(vehicle)):
+                    result = None
+                if result is None and vehicle:
+                    result = self._parse_uex_ship(vehicle)
+                if result is not None:
+                    if not vehicle or not (self._ship_aliases(result.name) & self._primary_ship_aliases(vehicle)):
+                        vehicle = await self._lookup_uex_vehicle(result.name)
+                    result = await self._enrich_uex_ship(result, vehicle)
+                    # A source outage must not poison the full-detail cache for a day.
+                    await self._cache.set(cache_key, self._ship_to_cache(result), 120)
+                return result
 
         pledge_data = await self._fetch_pledge_price(data)
         rsi_pledge_status = await self._fetch_rsi_pledge_status(data)
         if rsi_pledge_status is not None:
             pledge_data = {**(pledge_data or {}), **rsi_pledge_status}
         result = self._parse_ship_result(data, pledge_data)
+        vehicle = await self._lookup_uex_vehicle(result.name, data.get("uuid"),
+                                                 alternate_name=data.get("shipmatrix_name"))
+        result = await self._enrich_uex_ship(result, vehicle)
         if not result.image_url:
-            rsi_result = await self._lookup_rsi_ship(normalized_query)
+            rsi_result = await self._lookup_rsi_ship(result.name)
             if rsi_result and rsi_result.image_url:
                 result = replace(result, image_url=rsi_result.image_url)
-        await self._cache.set(cache_key, self._ship_to_cache(result), self._settings.cache_ttl_seconds)
+        ttl = self._settings.cache_ttl_seconds if result.purchase_data_available else 120
+        await self._cache.set(cache_key, self._ship_to_cache(result), ttl)
         return result
 
     async def autocomplete_ships(self, query: str, limit: int = 25) -> list[str]:
@@ -489,7 +509,9 @@ class StarCitizenWikiSource:
                 whole_name_starts.append(name)
             elif any(word.startswith(normalized_query) for word in words):
                 word_starts.append(name)
-            elif normalized_query in normalized_name:
+            elif normalized_query in normalized_name or any(
+                normalized_query in alias for alias in self._ship_aliases(name)
+            ):
                 contains.append(name)
 
         return (whole_name_starts + word_starts + contains)[:limit]
@@ -596,7 +618,7 @@ class StarCitizenWikiSource:
                     if value
                 )
             )
-            if query not in haystack:
+            if query not in haystack and not (self._ship_aliases(query) & self._ship_aliases(ship.name)):
                 return False
 
         field_values = {
@@ -623,8 +645,13 @@ class StarCitizenWikiSource:
         return True
 
     async def _lookup_rsi_ship(self, query: str) -> ShipResult | None:
-        results = await self._search_rsi_ships(query, limit=1)
-        return results[0] if results else None
+        results = await self._search_rsi_ships(query)
+        rows = [{"name": ship.name, "ship": ship} for ship in results]
+        aliases = self._ship_aliases(query)
+        # Pledge search can return special editions before the requested ship.
+        exact = [row for row in rows if aliases & self._primary_ship_aliases(row)]
+        matched = self._match_ship(query, exact)
+        return matched["ship"] if matched else None
 
     async def _search_rsi_ships(self, query: str, limit: int = 24) -> list[ShipResult]:
         seen: set[str] = set()
@@ -768,6 +795,7 @@ class StarCitizenWikiSource:
                 pledge_url=source_url,
             ),
             purchases=[],
+            purchase_data_available=False,
             source_url=source_url,
             source_name="Roberts Space Industries",
             image_url=next(
@@ -780,122 +808,237 @@ class StarCitizenWikiSource:
             ),
         )
 
+    @staticmethod
+    def _ship_name_key(value: object) -> str:
+        return " ".join(re.sub(r"[^a-z0-9]+", " ", str(value or "").lower()).split())
+
+    def _ship_aliases(self, value: object) -> set[str]:
+        key = self._ship_name_key(value)
+        aliases = {key}
+        for variant in self._rsi_ship_search_candidates(key):
+            aliases.add(self._ship_name_key(variant))
+        # The Mk IV name was added to the existing Constellation variants.
+        # Do not strip mark numbers from other families or from the Mk V.
+        aliases.update(x.replace("constellation mk iv ", "constellation ") for x in list(aliases))
+        # Verified catalog naming differences (not fuzzy variant matches).
+        for alias in list(aliases):
+            if alias in {"nova tank", "tumbril nova tank"}:
+                aliases.add("nova")
+            if alias.startswith("grey s market "):
+                aliases.add(alias.replace("grey s market ", "grey s ", 1))
+                aliases.add(alias.removeprefix("grey s market "))
+        return aliases - {""}
+
+    def _primary_ship_aliases(self, row: dict) -> set[str]:
+        return set().union(*(self._ship_aliases(row.get(key)) for key in
+            ("game_name", "name", "name_full")))
+
+    def _row_ship_aliases(self, row: dict) -> set[str]:
+        return self._primary_ship_aliases(row) | set().union(*(self._ship_aliases(row.get(key)) for key in
+            ("shipmatrix_name", "slug", "class_name", "uuid")))
+
+    def _match_ship(self, query: str, rows: list[dict]) -> dict | None:
+        key = self._ship_name_key(query)
+        if not key:
+            return None
+        # Explicit game identifiers must take precedence over aliases.
+        exact_id = [row for row in rows if any(
+            key == self._ship_name_key(row.get(field)) for field in ("uuid", "slug", "class_name")
+        )]
+        if len(exact_id) == 1:
+            return exact_id[0]
+        aliases = self._ship_aliases(query)
+        primary = [row for row in rows if aliases & self._primary_ship_aliases(row)]
+        exact = primary or [row for row in rows if aliases & self._row_ship_aliases(row)]
+        suffix = [row for row in rows if any(
+            name.endswith(" " + alias) for alias in aliases for name in self._primary_ship_aliases(row)
+        )]
+        matches = exact or suffix or [row for row in rows if any(
+            f" {alias} " in f" {name} " for alias in aliases for name in self._primary_ship_aliases(row)
+        )]
+        # A base ship and a gold-standard record can share the same displayed name.
+        # Otherwise never choose arbitrarily between different variants.
+        groups = {self._ship_name_key(row.get("game_name") or row.get("name_full") or row.get("name"))
+                  for row in matches}
+        if len(groups) != 1:
+            return None
+        return min(matches, key=lambda row: (
+            not bool((row.get("uex_prices") or {}).get("purchase")),
+            len(str(row.get("slug") or "")),
+            str(row.get("slug") or ""),
+        ))
+
+    async def _get_ship_catalog(self) -> list[dict]:
+        # Coalesce same-process requests; share only a complete compact catalog
+        # across the website and Discord workers through Postgres.
+        if not hasattr(self, "_ship_catalog_lock"):
+            self._ship_catalog_lock = asyncio.Lock()
+        async with self._ship_catalog_lock:
+            key = "star-citizen-wiki:ship-catalog:v1"
+            now = time.monotonic()
+            current = getattr(self, "_ship_catalog", None)
+            if current and now - self._ship_catalog_loaded_at < 86400:
+                return current
+            if now < getattr(self, "_ship_catalog_retry_at", 0):
+                return []
+            cached = await self._cache.get(key)
+            if isinstance(cached, list) and cached:
+                self._ship_catalog, self._ship_catalog_loaded_at = cached, now
+                return cached
+            # Avoid repeated upstream page requests if a catalog refresh fails.
+            self._ship_catalog_retry_at = now + 60
+            rows = []
+            page = 1
+            fields = ("uuid", "slug", "class_name", "game_name", "name", "shipmatrix_name",
+                      "manufacturer", "career", "role", "type", "size", "production_status",
+                      "cargo_capacity", "crew", "dimension", "description", "game_description",
+                      "msrp", "pledge_url", "web_url", "images", "uex_prices")
+            while True:
+                payload = await self._fetch_json(
+                    f"{self.base_url}/api/vehicles?page[size]=50&page[number]={page}"
+                )
+                entries = payload.get("data") if isinstance(payload, dict) else None
+                meta = payload.get("meta") if isinstance(payload, dict) else None
+                if not isinstance(entries, list) or not entries or not isinstance(meta, dict):
+                    return []
+                rows.extend({field: row.get(field) for field in fields}
+                            for row in entries if isinstance(row, dict))
+                if page >= int(meta.get("last_page") or 1):
+                    break
+                page += 1
+            if (len(rows) != int(meta.get("total") or len(rows))
+                    or any(not row["uuid"] or not (row["name"] or row["game_name"]) for row in rows)
+                    or len({row["uuid"] for row in rows}) != len(rows)):
+                return []
+            await self._cache.set(key, rows, 86400)
+            self._ship_catalog, self._ship_catalog_loaded_at = rows, now
+            return rows
+
     async def _get_ship_names(self) -> list[str]:
-        now = time.monotonic()
-        if self._ship_names is not None and now - getattr(self, "_ship_names_loaded_at", now) < 86400:
+        if getattr(self, "_ship_names", None) and (
+            time.monotonic() - getattr(self, "_ship_names_loaded_at", time.monotonic()) < 86400
+        ):
             return self._ship_names
-        self._ship_names = None
-
-        cached = await self._cache.get("star-citizen-wiki:ship-names:v1")
-        if isinstance(cached, list) and all(isinstance(name, str) for name in cached):
-            self._ship_names = cached
-            self._ship_names_loaded_at = now
-            return self._ship_names
-
-        names = await self._fetch_ship_names()
-        self._ship_names = names
-        self._ship_names_loaded_at = now
-        await self._cache.set("star-citizen-wiki:ship-names:v1", names, 86400)
+        catalog = await self._get_ship_catalog()
+        if not catalog:
+            catalog = await self._get_uex_rows("vehicles")
+        names = sorted({str(row.get("game_name") or row.get("name_full") or row.get("name"))
+                        for row in catalog if row.get("game_name") or row.get("name_full") or row.get("name")},
+                       key=str.lower)
+        if names and any(row.get("game_name") for row in catalog):
+            self._ship_names = names
+            self._ship_names_loaded_at = time.monotonic()
         return names
 
     async def _get_ship_summaries(self) -> list[ShipResult]:
-        if self._ship_summaries is not None:
+        if getattr(self, "_ship_summaries", None) is not None and (
+            time.monotonic() - getattr(self, "_ship_summaries_loaded_at", time.monotonic()) < 86400
+        ):
             return self._ship_summaries
-
-        cached = await self._cache.get("star-citizen-wiki:ship-summaries:v2")
-        if isinstance(cached, list):
-            self._ship_summaries = [self._ship_from_cache(item) for item in cached if isinstance(item, dict)]
+        catalog = await self._get_ship_catalog()
+        groups: dict[str, list[dict]] = {}
+        for row in catalog:
+            name = row.get("game_name") or row.get("name")
+            if name:
+                groups.setdefault(name, []).append(row)
+        summaries = []
+        for name, rows in groups.items():
+            row = self._match_ship(name, rows) or rows[0]
+            ship = self._parse_ship_result(row, None)
+            vehicle = await self._lookup_uex_vehicle(name, row.get("uuid"),
+                                                     alternate_name=row.get("shipmatrix_name"))
+            ship = await self._enrich_uex_ship(ship, vehicle)
+            summaries.append(ship)
+        if not summaries:
+            fallback = [await self._enrich_uex_ship(self._parse_uex_ship(row), row)
+                        for row in await self._get_uex_rows("vehicles")]
+            return sorted(fallback, key=lambda ship: ship.name.lower())
+        if summaries:
+            self._ship_summaries = sorted(summaries, key=lambda ship: ship.name.lower())
+            self._ship_summaries_loaded_at = time.monotonic()
             return self._ship_summaries
+        return []
 
-        summaries = await self._fetch_ship_summaries()
-        self._ship_summaries = summaries
-        await self._cache.set(
-            "star-citizen-wiki:ship-summaries:v2",
-            [self._ship_to_cache(ship) for ship in summaries],
-            86400,
+    async def _get_uex_rows(self, endpoint: str) -> list[dict]:
+        key = f"uex:{endpoint}:ship-lookup:v1"
+        if not hasattr(self, "_uex_ship_rows"):
+            self._uex_ship_rows = {}
+        now = time.monotonic()
+        memory = self._uex_ship_rows.get(endpoint)
+        if memory and now < memory[0]:
+            return memory[1]
+        cached = await self._cache.get(key)
+        if isinstance(cached, list) and cached:
+            self._uex_ship_rows[endpoint] = (now + 86400, cached)
+            return cached
+        payload = await self._fetch_json(f"https://api.uexcorp.uk/2.0/{endpoint}")
+        rows = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(rows, list) or not rows:
+            self._uex_ship_rows[endpoint] = (now + 60, [])
+            return []
+        rows = [row for row in rows if isinstance(row, dict)]
+        if rows:
+            await self._cache.set(key, rows, 86400)
+            self._uex_ship_rows[endpoint] = (now + 86400, rows)
+        return rows
+
+    async def _lookup_uex_vehicle(self, name: str, uuid: str | None = None,
+                                  allow_partial: bool = False,
+                                  alternate_name: str | None = None) -> dict | None:
+        rows = await self._get_uex_rows("vehicles")
+        aliases = self._ship_aliases(name)
+        exact = [row for row in rows if aliases & self._primary_ship_aliases(row)]
+        if not exact and alternate_name:
+            aliases = self._ship_aliases(alternate_name)
+            exact = [row for row in rows if aliases & self._primary_ship_aliases(row)]
+        # UEX sometimes reuses a UUID across variants (Guardian QI/MX and
+        # Prowler/Utility). Only accept it when the names also agree.
+        if uuid:
+            matched = [row for row in exact if row.get("uuid") == uuid]
+            if len(matched) == 1:
+                return matched[0]
+        if len(exact) == 1:
+            return exact[0]
+        return self._match_ship(name, exact or (rows if allow_partial else []))
+
+    def _parse_uex_ship(self, vehicle: dict) -> ShipResult:
+        return ShipResult(
+            name=vehicle.get("name_full") or vehicle.get("name"),
+            manufacturer=None, career=None, role=None, vehicle_type=None, size=None,
+            status="in-concept" if vehicle.get("is_concept") else None,
+            cargo_capacity=vehicle.get("scu"), crew=vehicle.get("crew"),
+            length=vehicle.get("length"), beam=vehicle.get("width"), height=vehicle.get("height"),
+            description=None, pledge=None, purchases=[],
+            source_url="https://uexcorp.space/vehicles/", source_name="UEX",
+            image_url=vehicle.get("url_photo"), purchase_data_available=False,
         )
-        return summaries
 
-    async def _ship_lookup_candidates(self, query: str) -> list[str]:
-        normalized_query = self._normalize_name(query)
-        candidates = [query]
-
-        try:
-            ship_names = await self._get_ship_names()
-        except Exception:
-            return candidates
-
-        exact_matches = [
-            name
-            for name in ship_names
-            if self._normalize_name(name) == normalized_query
-        ]
-        word_matches = [
-            name
-            for name in ship_names
-            if normalized_query in self._normalize_name(name).split()
-            and name not in exact_matches
-        ]
-        contains_matches = [
-            name
-            for name in ship_names
-            if normalized_query in self._normalize_name(name)
-            and name not in exact_matches
-            and name not in word_matches
-        ]
-
-        for candidate in exact_matches + word_matches + contains_matches:
-            if candidate not in candidates:
-                candidates.append(candidate)
-
-        return candidates[:5]
-
-    async def _fetch_ship_names(self) -> list[str]:
-        names: set[str] = set()
-        page = 1
-        last_page = 1
-
-        while page <= last_page:
-            payload = await self._fetch_json(f"{self.base_url}/api/v2/vehicles?page[number]={page}")
-            if not payload:
-                break
-
-            meta = payload.get("meta") if isinstance(payload.get("meta"), dict) else {}
-            last_page = int(meta.get("last_page") or last_page)
-
-            for vehicle in payload.get("data", []):
-                if not isinstance(vehicle, dict):
-                    continue
-                name = vehicle.get("game_name") or vehicle.get("name")
-                if isinstance(name, str) and name.strip():
-                    names.add(name.strip())
-
-            page += 1
-
-        return sorted(names, key=lambda name: name.lower())
-
-    async def _fetch_ship_summaries(self) -> list[ShipResult]:
-        ships: dict[str, ShipResult] = {}
-        page = 1
-        last_page = 1
-
-        while page <= last_page:
-            payload = await self._fetch_json(f"{self.base_url}/api/v2/vehicles?page[number]={page}")
-            if not payload:
-                break
-
-            meta = payload.get("meta") if isinstance(payload.get("meta"), dict) else {}
-            last_page = int(meta.get("last_page") or last_page)
-
-            for vehicle in payload.get("data", []):
-                if not isinstance(vehicle, dict):
-                    continue
-                ship = self._parse_ship_result(vehicle, pledge_data=None)
-                ships[ship.name] = ship
-
-            page += 1
-
-        return sorted(ships.values(), key=lambda ship: ship.name.lower())
+    async def _enrich_uex_ship(self, result: ShipResult, vehicle: dict | None) -> ShipResult:
+        if not vehicle:
+            return result
+        rows = await self._get_uex_rows("vehicles_purchases_prices")
+        purchases = []
+        for row in rows:
+            if row.get("id_vehicle") != vehicle.get("id") or not isinstance(row.get("price_buy"), (int, float)) or row["price_buy"] <= 0:
+                continue
+            parts = dict.fromkeys(row.get(key) for key in (
+                "city_name", "space_station_name", "outpost_name", "moon_name", "planet_name", "star_system_name"
+            ) if row.get(key))
+            purchases.append(ShipPurchase(
+                price=row["price_buy"], terminal_name=row.get("terminal_name") or "Unknown terminal",
+                location=" / ".join(parts) or None,
+                uex_link=f"https://uexcorp.space/vehicles/home/list/in_game_sell/?id_terminal={row['id_terminal']}"
+                    if row.get("id_terminal") else None,
+            ))
+        return replace(result,
+            cargo_capacity=result.cargo_capacity if result.cargo_capacity is not None else vehicle.get("scu"),
+            crew=result.crew if result.crew is not None else vehicle.get("crew"),
+            length=result.length if result.length is not None else vehicle.get("length"),
+            beam=result.beam if result.beam is not None else vehicle.get("width"),
+            height=result.height if result.height is not None else vehicle.get("height"),
+            purchases=sorted(purchases, key=lambda item: item.price)[:5] if rows else result.purchases,
+            purchase_data_available=bool(rows) or result.purchase_data_available,
+        )
 
     async def _fetch_text(self, url: str) -> str | None:
         try:
@@ -927,29 +1070,16 @@ class StarCitizenWikiSource:
                 return None
             await self._cache.set(cache_key, prices, 86400)
 
-        names = {
-            self._normalize_name(data.get("game_name")),
-            self._normalize_name(data.get("name")),
-            self._normalize_name(data.get("shipmatrix_name")),
-        }
-        names.discard("")
-
-        exact_matches = [
-            price
-            for price in prices
-            if isinstance(price, dict)
-            and self._normalize_name(price.get("vehicle_name")) in names
-        ]
-        if exact_matches:
-            return self._preferred_pledge_price(exact_matches)
-
-        fallback_matches = [
-            price
-            for price in prices
-            if isinstance(price, dict)
-            and any(name in self._normalize_name(price.get("vehicle_name")) for name in names)
-        ]
-        return self._preferred_pledge_price(fallback_matches)
+        names = self._primary_ship_aliases(data)
+        exact_matches = [price for price in prices if isinstance(price, dict)
+                         and names & self._ship_aliases(price.get("vehicle_name"))]
+        if not exact_matches:
+            matrix_aliases = self._ship_aliases(data.get("shipmatrix_name"))
+            exact_matches = [price for price in prices if isinstance(price, dict)
+                             and matrix_aliases & self._ship_aliases(price.get("vehicle_name"))]
+        if len({price.get("id_vehicle") for price in exact_matches}) > 1:
+            return None
+        return self._preferred_pledge_price(exact_matches)
 
     async def _fetch_rsi_pledge_status(self, data: dict) -> dict | None:
         ship_name = self._rsi_store_ship_name(data)
@@ -1063,14 +1193,12 @@ class StarCitizenWikiSource:
         return None
 
     def _preferred_rsi_ship_resource(self, resources: list, ship_name: str) -> dict | None:
-        normalized = self._normalize_name(ship_name)
-        for resource in resources:
-            if not isinstance(resource, dict):
-                continue
-            title = self._normalize_name(resource.get("title"))
-            if title == normalized:
-                return resource
-        return next((resource for resource in resources if isinstance(resource, dict)), None)
+        rows = [{"name": resource.get("title"), "resource": resource}
+                for resource in resources if isinstance(resource, dict) and resource.get("title")]
+        aliases = self._ship_aliases(ship_name)
+        exact = [row for row in rows if aliases & self._row_ship_aliases(row)]
+        match = self._match_ship(ship_name, exact)
+        return match["resource"] if match else None
 
     def _parse_result(self, html: str, query: str, fallback_url: str) -> LookupResult | None:
         soup = BeautifulSoup(html, "html.parser")
@@ -1141,6 +1269,7 @@ class StarCitizenWikiSource:
             description=description,
             pledge=pledge,
             purchases=purchases,
+            purchase_data_available=isinstance(uex_prices.get("purchase"), list),
             source_url=str(data.get("web_url") or f"{self.base_url}/vehicles/{data.get('slug', '')}"),
             source_name=self.name,
             image_url=self._ship_image_url(data),
